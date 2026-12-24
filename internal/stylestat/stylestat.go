@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
 // minChapters 少于此章数不出统计——样本太小，频率没有意义。
@@ -22,7 +24,7 @@ const phraseWindow = 20
 // 动态短语挖掘时跳过（出场人名天然高频，不是文风问题）。
 type Input struct {
 	Chapters  []string
-	Titles    []string
+	Titles    []string // 已完成章节的终稿首行，保留 Markdown 与章号；缺失时回落到摘要标题
 	Stopwords []string
 }
 
@@ -88,7 +90,7 @@ var patternDefs = []struct {
 var (
 	sentenceSplit = regexp.MustCompile(`[。！？\n]+`)
 	openingTimeRe = regexp.MustCompile(`夜|清晨|黎明|天亮|醒来|晨光|一整夜`)
-	titlePrefixRe = regexp.MustCompile(`^#{0,2}\s*第[零〇一二三四五六七八九十百千万\d]+章`)
+	titlePrefixRe = regexp.MustCompile(`^#{0,6}\s*第\s*[零〇一二三四五六七八九十百千万两\d]+\s*章`)
 )
 
 // shortEndingRunes 末行不超过此字数计为"短结尾"。
@@ -254,7 +256,7 @@ func repeatedSentences(chapters []string) []SentenceStat {
 		if len(r.chapters) < 3 {
 			continue
 		}
-		out = append(out, SentenceStat{Text: truncateRunes(sent, 40), Chapters: len(r.chapters), Count: r.count})
+		out = append(out, SentenceStat{Text: utils.TruncateRunes(sent, 40), Chapters: len(r.chapters), Count: r.count})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Count != out[j].Count {
@@ -313,7 +315,8 @@ func titleFormats(titles []string) *TitleStat {
 	}
 	t := &TitleStat{}
 	for _, title := range titles {
-		if strings.TrimSpace(title) == "" {
+		title = strings.TrimSpace(title)
+		if title == "" {
 			continue
 		}
 		if titlePrefixRe.MatchString(title) {
@@ -349,14 +352,6 @@ func firstParagraph(text string) string {
 		return line
 	}
 	return ""
-}
-
-func truncateRunes(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "…"
 }
 
 func round1(f float64) float64 { return float64(int(f*10+0.5)) / 10 }

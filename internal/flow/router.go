@@ -83,13 +83,16 @@ type State struct {
 	// 自然结构操作统一吸收，不为每章额外派发规划师。
 	ImmediateFeedbackCount int
 
-	// 外部修订后最早一个需要由 Editor 重新生成的弧/卷工件。
+	// 正常收尾或修订/返工后最早一个需要由 Editor 生成的聚合工件。
 	AggregateRefresh *AggregateRefresh
 
 	// 返工队首章是否还没有重写指令（chapter_contract）。
 	// 只给 writer 一句"重写第 N 章"等于不给方向：实测 Editor 判定队列里最严重的
 	// 问题就是 architect_directive_unclear——症状列了一堆，却没说该写成什么样。
 	RewriteHeadNeedsDirective bool
+
+	// 整批正文返工结束后的单次定向复核，优先于摘要和续写。
+	ReviewRecheck *domain.ReviewEntry
 }
 
 // Route 根据事实返回下一步确定性指令；返回 nil 由 Engine 按调用上下文处理。
@@ -173,6 +176,16 @@ func Route(s State) *Instruction {
 	if p.Flow == domain.FlowSteering {
 		return nil
 	}
+	if review := s.ReviewRecheck; review != nil {
+		return &Instruction{
+			Agent: "editor",
+			Task: fmt.Sprintf(
+				"复核 scope=%s、chapter=%d 的原评审返工：调用 novel_context(chapter=%d)，仅回读 working_memory.review_recheck 指定的修改章节并核对原问题，用 save_review_check 保存一次复核结论；保留未解决项，不新增返工或重做全量评审",
+				review.Scope, review.Chapter, review.Chapter,
+			),
+			Reason: "正文返工已排空，定向复核尚未完成",
+		}
+	}
 	if refresh := s.AggregateRefresh; refresh != nil {
 		switch refresh.Kind {
 		case AggregateArcReview:
@@ -241,7 +254,7 @@ func Route(s State) *Instruction {
 		case b.NeedsExpansion && b.NextArc > 0:
 			return &Instruction{
 				Agent:  "architect_long",
-				Task:   fmt.Sprintf("展开第 %d 卷第 %d 弧（save_foundation type=expand_arc）", b.NextVolume, b.NextArc),
+				Task:   fmt.Sprintf("展开第 %d 卷第 %d 弧（expand_next_arc）", b.NextVolume, b.NextArc),
 				Reason: "下一弧骨架待展开",
 			}
 		case b.NeedsNewVolume:

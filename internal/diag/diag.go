@@ -38,6 +38,8 @@ var allRules = []RuleFunc{
 	PayoffMissPattern,
 	ExcessiveRewrites,
 	WordCountAnomaly,
+	UnresolvedReviewRecheck,
+	UnverifiedReviewRevisions,
 	// Planning
 	StaleForeshadow,
 	CompassDrift,

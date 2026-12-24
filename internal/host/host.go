@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/voocel/agentcore"
+	"github.com/voocel/agentcore/subagent"
 	"github.com/voocel/ainovel-cli/assets"
 	"github.com/voocel/ainovel-cli/internal/agents"
 	"github.com/voocel/ainovel-cli/internal/agents/ctxpack"
@@ -31,6 +33,7 @@ import (
 	storepkg "github.com/voocel/ainovel-cli/internal/store"
 	"github.com/voocel/ainovel-cli/internal/tools"
 	"github.com/voocel/ainovel-cli/internal/userrules"
+	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
 // Host 是运行时外壳:生命周期/干预入口/事件投影/模型管理。
@@ -92,6 +95,10 @@ const (
 	lifecycleCompleted lifecycle = "completed"
 )
 
+// userRulesBuildTimeout 封顶启动/恢复期的规则归一化。整本大纲作为输入时单次调用
+// 可达分钟级,留足余量;超时按既有 degraded 路径降级为 raw preferences,不阻塞开书。
+const userRulesBuildTimeout = 3 * time.Minute
+
 // New 创建 Host。
 func New(cfg bootstrap.Config, bundle assets.Bundle, options ...NewOption) (*Host, error) {
 	cfg.FillDefaults()
@@ -134,9 +141,6 @@ func New(cfg bootstrap.Config, bundle assets.Bundle, options ...NewOption) (*Hos
 
 	slog.Info("启动", "module", "boot", "provider", cfg.Provider, "model", cfg.ModelName, "output", cfg.OutputDir)
 
-	// 起后台 goroutine 从 OpenRouter 刷新模型元数据（窗口/价格），磁盘缓存 24h。
-	modelreg.StartPricingRefresh(modelreg.DefaultRegistry(), bootstrap.DefaultConfigDir())
-
 	store := storepkg.NewStore(cfg.OutputDir)
 	// 派生 Markdown 的标签跟随作品语种：这些视图会被 novel_context 读回上下文，
 	// 标签语种和正文语种不一致会把模型往另一种语言上拽。
@@ -144,11 +148,16 @@ func New(cfg bootstrap.Config, bundle assets.Bundle, options ...NewOption) (*Hos
 	if err := store.Init(); err != nil {
 		return nil, fmt.Errorf("init store: %w", err)
 	}
+	if err := upgradeProject(store); err != nil {
+		return nil, err
+	}
 	// RunMeta 是所有控制语义的事实源，必须在构造模型/后台任务之前完成校验。
 	// 未知 advance mode 直接返回结构化错误；禁止猜测降级后继续写盘。
 	if err := store.RunMeta.Init(cfg.Style, cfg.Provider, cfg.ModelName); err != nil {
 		return nil, fmt.Errorf("init run meta: %w", err)
 	}
+	// 起后台 goroutine 从 OpenRouter 刷新模型元数据（窗口/价格），磁盘缓存 24h。
+	modelreg.StartPricingRefresh(modelreg.DefaultRegistry(), bootstrap.DefaultConfigDir())
 
 	models, err := bootstrap.NewModelSet(cfg)
 	if err != nil {
@@ -212,6 +221,9 @@ func New(cfg bootstrap.Config, bundle assets.Bundle, options ...NewOption) (*Hos
 	}
 	h.runCtx, h.runCancel = context.WithCancel(context.Background())
 	h.observer = newObserver(store, h.emitEvent, h.emitDelta, h.emitClear)
+	workers.SetEventObserver(func(meta subagent.RunMeta, ev agentcore.Event) {
+		h.observer.handleWorkerEvent(meta.Agent, ev)
+	})
 	// 宿主侧 Arbiter 与 Worker 共用同一条 ToolProgress → observer → 工作台链路。
 	h.runCtx = agentcore.WithToolProgress(h.runCtx, h.observer.workerProgress)
 	if cfg.Notify.IsEnabled() {
@@ -303,20 +315,38 @@ func (h *Host) PrepareUserRules(rawPrompt string) error {
 	if err := h.refuseNewBookOverExisting(); err != nil {
 		return err
 	}
+	// 归一化是启动期的第一次 LLM 调用：必须可取消(runCtx)且有超时上限——
+	// llmretry 对 retryable 错误(429/5xx/超时)会一直重试到 ctx 结束,
+	// 裸 context.Background() 会让 provider 持续限流时永久卡在这里(issue #125)。
+	// 超时落到既有 degraded 路径：宁可降级为 raw preferences 也不阻塞开书。
+	ctx, cancel := context.WithTimeout(h.runCtx, userRulesBuildTimeout)
+	defer cancel()
 	svc := userrules.NewService(h.store, h.models.Default, rules.DefaultOptions())
-	snap, err := svc.Build(context.Background(), rawPrompt)
+	snap, err := runObservedStep(h.observer, "SYSTEM", "rules", "规则归一化",
+		func() (*rules.Snapshot, error) { return svc.Build(ctx, rawPrompt) })
 	if err != nil {
 		return fmt.Errorf("用户规则快照落盘失败，无法继续: %w", err)
 	}
 	logUserRulesSnapshot(snap)
+	// 归一化失败是静默降级(normalizeOrDegrade)——不报错但规则没被结构化,
+	// 用户有权知道自己的要求只是以原文形态生效。
+	if snap != nil && snap.Status == rules.StatusDegraded {
+		h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Level: "warn",
+			Summary: "部分规则未能归一化，已按原文作为风格偏好生效",
+			Detail:  strings.Join(snap.Uncertain, "; ")})
+	}
 	return nil
 }
 
 // ensureUserRules 在恢复路径确保快照存在；缺失时按
 // system_defaults + rules 文件生成。
 func (h *Host) ensureUserRules() {
+	// 与 PrepareUserRules 同源：快照缺失时 GetOrBuild 会走 Build 发起 LLM 调用,
+	// 同样必须可取消 + 有超时,否则恢复路径复现 issue #125 的静默卡死。
+	ctx, cancel := context.WithTimeout(h.runCtx, userRulesBuildTimeout)
+	defer cancel()
 	svc := userrules.NewService(h.store, h.models.Default, rules.DefaultOptions())
-	snap, err := svc.GetOrBuild(context.Background())
+	snap, err := svc.GetOrBuild(ctx)
 	if err != nil {
 		slog.Warn("用户规则快照读取/生成失败，运行时将退到内置默认", "module", "rules", "err", err)
 		return
@@ -366,7 +396,8 @@ func (h *Host) StartPrepared(rawRequirement string) error {
 	if err := h.refuseNewBookOverExisting(); err != nil {
 		return err
 	}
-	if err := upgradeProject(h.store); err != nil {
+	// 导入门禁先于下面的进度重置与启动裁定：否则白花一次模型调用、改掉半导入书的状态后才被拦下。
+	if err := h.refuseOverUnfinishedImport(); err != nil {
 		return err
 	}
 	if err := h.budget.Refuse(); err != nil {
@@ -444,21 +475,26 @@ func (h *Host) refuseNewBookOverExisting() error {
 		name, len(progress.CompletedChapters))
 }
 
+// refuseOverUnfinishedImport 是跨重启门禁：存在未完成导入工作区时，禁止普通 Engine
+// 消费半发布状态（RFC §12.5）。
+func (h *Host) refuseOverUnfinishedImport() error {
+	active, done, err := imp.ResumeStatus(h.store)
+	if err != nil {
+		return fmt.Errorf("导入状态读取失败，已阻止普通创作覆盖现有工件：%w", err)
+	}
+	if active && !done {
+		return errors.New("存在未完成的外部小说导入，请先执行 /import 恢复完成后再继续创作")
+	}
+	return nil
+}
+
 // startEngine 统一的引擎启动入口(Start/Resume/Continue/干预重启共用)。
 // lifecycle 必须先于 goroutine 启动置为 running:引擎可能立即结束(完本/无路由),
 // runEnded 会把 lifecycle 落到终态;若顺序颠倒,runEnded 先跑、这里再写 running,
 // UI 将永远显示"运行中"而引擎实际已停。
 func (h *Host) startEngine(initial *flow.Instruction) bool {
-	// 跨重启门禁：存在未完成导入工作区时，禁止普通 Engine 消费半发布状态（RFC §12.5）。
-	active, done, importErr := imp.ResumeStatus(h.store)
-	if importErr != nil {
-		h.emitEvent(Event{Time: time.Now(), Category: "ERROR", Level: "error",
-			Summary: "导入状态读取失败，已阻止普通创作覆盖现有工件：" + importErr.Error()})
-		return false
-	}
-	if active && !done {
-		h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Level: "warn",
-			Summary: "存在未完成的外部小说导入，请先执行 /import 恢复完成后再继续创作"})
+	if err := h.refuseOverUnfinishedImport(); err != nil {
+		h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Level: "warn", Summary: err.Error()})
 		return false
 	}
 	h.mu.Lock()
@@ -477,7 +513,6 @@ func (h *Host) startEngine(initial *flow.Instruction) bool {
 	if h.engine.isRunning() {
 		return false
 	}
-	h.observer.setAborting(false)
 	previous := h.lifecycle
 	h.lifecycle = lifecycleRunning
 	if !h.engine.start(initial) {
@@ -542,10 +577,6 @@ func (h *Host) Resume() (string, error) {
 		return "", fmt.Errorf("%s进行中，请先完成后再恢复创作", ex)
 	}
 	h.mu.Unlock()
-	if err := upgradeProject(h.store); err != nil {
-		return "", err
-	}
-
 	label, err := resumeLabel(h.store)
 	if err != nil {
 		return "", err
@@ -668,7 +699,7 @@ func (h *Host) doIntervention(text string, restart bool) error {
 
 	h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Summary: "裁定: " + decision.Reason, Level: "info"})
 	if decision.Answer != "" {
-		h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Summary: decision.Answer, Level: "info"})
+		h.emitEvent(Event{Time: time.Now(), Category: "ANSWER", Agent: "arbiter", Summary: decision.Answer, Detail: decision.Answer, Level: "info"})
 	}
 	// 任一动作持久化失败 → 保留 PendingSteer(恢复时整条重放重新裁定;
 	// hold/reopen 幂等、dispatch 经新事实重询,重放安全)。
@@ -895,9 +926,6 @@ func (h *Host) abortWithEvent(summary, level string) bool {
 	cancelExclusive := h.exclusiveCancel
 	h.mu.Unlock()
 	if running {
-		// 置位必须在 engine.abort 之前：cancel 传播会立刻引发 stream init / worker
-		// 失败事件，observer 凭此标志识别为 abort 衍生噪声并抑制。
-		h.observer.setAborting(true)
 		h.engine.abort()
 		h.emitEvent(Event{Time: time.Now(), Category: "SYSTEM", Summary: summary, Level: level})
 		return true
@@ -924,7 +952,6 @@ func (h *Host) Close() {
 		cancelExclusive := h.exclusiveCancel
 		h.mu.Unlock()
 
-		h.observer.setAborting(true)
 		if h.runCancel != nil {
 			h.runCancel() // 中断在途的宿主侧裁定调用与 supervisor 转发
 		}
@@ -1202,7 +1229,7 @@ func (h *Host) Snapshot() UISnapshot {
 
 	if book, _ := h.store.Book.Load(); book != nil {
 		snap.BookTitle = book.Title
-		snap.Synopsis = truncate(book.Synopsis, 200)
+		snap.Synopsis = utils.TruncateRunes(book.Synopsis, 200)
 	}
 	progress, _ := h.store.Progress.Load()
 	if progress != nil {
@@ -1246,7 +1273,7 @@ func (h *Host) Snapshot() UISnapshot {
 // fillDetails 填充详情区:设定、角色、最近 commit/review/摘要。
 func (h *Host) fillDetails(snap *UISnapshot, progress *domain.Progress) {
 	if premise, _ := h.store.Outline.LoadPremise(); premise != "" {
-		snap.Premise = truncate(premise, 80)
+		snap.Premise = utils.TruncateRunes(premise, 80)
 	}
 	if outline, _ := h.store.Outline.LoadOutline(); len(outline) > 0 {
 		completed := make(map[int]struct{})
@@ -1294,9 +1321,13 @@ func (h *Host) fillDetails(snap *UISnapshot, progress *domain.Progress) {
 			snap.Characters = append(snap.Characters, label)
 		}
 	}
-	if ledger, _ := h.store.Cast.Load(); len(ledger) > 0 {
-		snap.SupportingCount = len(ledger)
-		recent, _ := h.store.Cast.RecentActive(5)
+	if progress != nil && len(progress.CompletedChapters) > 0 {
+		cast, err := h.store.BuildCast(progress.CompletedChapters)
+		if err != nil {
+			slog.Warn("配角视图投影失败", "module", "host.snapshot", "err", err)
+		}
+		snap.SupportingCount = len(cast)
+		recent := domain.RecentCast(cast, 5)
 		for _, e := range recent {
 			label := e.Name
 			if e.BriefRole != "" {
@@ -1328,7 +1359,7 @@ func (h *Host) fillDetails(snap *UISnapshot, progress *domain.Progress) {
 			ch := progress.CompletedChapters[i]
 			if summary, err := h.store.Summaries.LoadSummary(ch); err == nil && summary != nil {
 				snap.RecentSummaries = append(snap.RecentSummaries,
-					fmt.Sprintf("第%d章: %s", ch, truncate(summary.Summary, 50)))
+					fmt.Sprintf("第%d章: %s", ch, utils.TruncateRunes(summary.Summary, 50)))
 			}
 		}
 	}
@@ -1554,7 +1585,7 @@ func (h *Host) PauseForCoCreate() bool {
 	running := h.lifecycle == lifecycleRunning
 	h.mu.Unlock()
 
-	// 运行中复用 abortWithEvent 停机（running→paused + setAborting + Abort + 事件），与手动
+	// 运行中复用 abortWithEvent 停机（running→paused + Abort + 事件），与手动
 	// 暂停同序、不另抄一遍；已停止（idle/paused）只置标记，规划完经 Continue 续跑。
 	if running {
 		h.abortWithEvent("进入阶段共创，创作已暂停", "info")
@@ -1677,14 +1708,6 @@ func (h *Host) requireCleanChapters() error {
 	return nil
 }
 
-func truncate(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "..."
-}
-
 // ImportFrom 启动一次外部小说语义编译导入：ingest → segment → analyze → synthesize → publish。
 // 模型只裁定开放语义（边界/事实/综合），Go 掌管坐标/覆盖/幂等；与 Engine 运行互斥，
 // 导入完成后由 AdvanceHold 决定是否续写。
@@ -1760,11 +1783,8 @@ func (h *Host) importModelRuntime(role string, model agentcore.ChatModel) imp.Mo
 		name = bootstrap.ModelName(model)
 		provider = bootstrap.ModelProvider(model)
 	}
-	// context / completion 上限：registry 是唯一可信来源（被包装模型的 Info() 不含窗口）。
+	// context 上限：被包装模型的 Info() 不含窗口，按配置与 registry 解析。
 	rt.ContextTokens, _ = h.cfg.ResolveContextWindow(provider, name)
-	if entry, ok := modelreg.DefaultRegistry().Resolve(name); ok {
-		rt.MaxOutputTokens = entry.MaxTokens
-	}
 	// thinking：按角色 reasoning effort 与模型能力 resolve；不支持则不发（与 arbiter 同策略）。
 	if level, err := agents.ParseThinkingLevel(h.cfg.ResolveReasoningEffort(role)); err == nil {
 		if resolved, ok := agents.ResolveThinkingForModel(model, level); ok {

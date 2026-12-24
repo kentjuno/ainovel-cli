@@ -200,6 +200,19 @@ func (e *engine) run(ctx context.Context) {
 				e.pauseWithNotify(notify.KindWorkerFailure, "路由事实读取失败，已暂停: "+err.Error())
 				return
 			}
+			// 重开返工的复核可能已落盘，而进程尚未来得及回写完本状态。
+			// 沿用工具侧的完结判定，恢复时不再派发模型去决定一次已完成的收尾。
+			if state.Progress != nil && state.Progress.Phase == domain.PhaseWriting &&
+				state.Progress.ReopenedFromComplete && len(state.Progress.PendingRewrites) == 0 {
+				complete, reconcileErr := tools.ReconcileRewrittenBook(e.store, state.Progress)
+				if reconcileErr != nil {
+					e.pauseWithNotify(notify.KindWorkerFailure, "返工完结状态恢复失败，已暂停: "+reconcileErr.Error())
+					return
+				}
+				if complete {
+					continue
+				}
+			}
 			// 卷摘要可能已落盘而进程尚未来得及 MarkComplete。聚合工件全部齐备时
 			// 先按事实补做完结判定，再交给 Router，避免收官卷被误派去续卷。
 			if state.AggregateRefresh == nil && state.Progress != nil && state.Progress.Layered &&
@@ -401,7 +414,7 @@ func (e *engine) precheck(inst *flow.Instruction) (*flow.Instruction, error) {
 				// 是说给 LLM 的;Engine 直接做正确的事)。
 				return &flow.Instruction{
 					Agent:  "architect_long",
-					Task:   fmt.Sprintf("下一弧为骨架(%s)。调用 save_foundation(type=expand_arc) 展开下一弧;若当前卷已写完,改用 type=append_volume 追加并展开下一卷。", err),
+					Task:   fmt.Sprintf("下一弧为骨架(%s)。调用 expand_next_arc 展开下一弧；若当前卷已写完，改用 save_foundation(type=append_volume) 追加并展开下一卷。", err),
 					Reason: "写作目标章未展开,先展开再续写",
 				}, nil
 			}
@@ -775,8 +788,7 @@ func (e *engine) applyControlOp(ctx context.Context, op controlOp) error {
 		}
 	}
 	if op.reopen != nil {
-		args, _ := json.Marshal(map[string]any{"chapters": op.reopen.Chapters, "reason": op.reopen.Reason})
-		if _, err := tools.NewReopenBookTool(e.store).Execute(ctx, args); err != nil {
+		if err := tools.ReopenBook(e.store, op.reopen.Chapters, op.reopen.Reason); err != nil {
 			e.emitEvent(Event{Time: time.Now(), Category: "ERROR", Summary: "重开返工失败: " + err.Error(), Level: "error"})
 			fail(err)
 		} else {

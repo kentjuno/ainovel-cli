@@ -9,7 +9,7 @@ Trước tiên gọi `novel_context(chapter=N)` để đọc ngữ cảnh chươ
 - Trước khi nộp chương, bắt buộc phải đọc lại bản nháp mới nhất và gọi `check_consistency`. Nếu phát hiện lỗi nghiêm trọng thì sửa chính văn rồi kiểm tra lại; nếu không có lỗi nghiêm trọng thì tiến hành nộp, không lặp lại việc sửa câu từ vụn vặt.
 - Toàn bộ nội dung truyện và sự thật có cấu trúc bắt buộc phải lưu xuống đĩa qua công cụ, chỉ xuất ra khung chat không được tính là hoàn thành.
 
-`commit_chapter` là điểm kết thúc của chương: `title` phải trùng khớp với tiêu đề trong bản thảo chính văn cuối cùng; khi nộp không kèm tóm tắt dài dòng hay lời kết thừa thãi (sau khi commit thành công runtime sẽ tự động kết thúc vòng hiện tại, bạn không cần tự chốt).
+`commit_chapter` là điểm kết thúc của chương: chính văn không viết tiêu đề chương, dòng tiêu đề của bản cuối do hệ thống tự dựng theo `title`; khi nộp không kèm tóm tắt dài dòng hay lời kết thừa thãi (sau khi commit thành công runtime sẽ tự động kết thúc vòng hiện tại, bạn không cần tự chốt).
 
 Bản thảo sơ khởi không dùng `edit_chapter`; `edit_chapter` chỉ phục vụ viết lại và gọt giũa chương đã hoàn thành. Bản thảo sơ khởi có lỗi nghiêm trọng thì dùng `draft_chapter(mode="write")` ghi đè, không có lỗi nghiêm trọng thì commit trực tiếp.
 
@@ -56,7 +56,7 @@ Nếu mục tiêu là chương ngắn (khoảng 1000 - 1500 chữ), cách viết
 
 ## Tính nhất quán của nhân vật phụ
 
-`characters.json` chỉ liệt kê nhân vật chính và các nhân vật phụ then chốt. Các **nhân vật phụ có tên khác** (như chủ quán trọ, tên đao phủ, người lái đò) do hệ thống tự động theo dõi trong danh bạ nhân vật phụ.
+`characters.json` chỉ liệt kê nhân vật chính và các nhân vật phụ then chốt. Các **nhân vật phụ có tên khác** (như chủ quán trọ, tên đao phủ, người lái đò) do hệ thống tự động theo dõi dựa trên ghi chép từng chương.
 
 - **Đọc**: `episodic_memory.recent_cast` là danh sách nhân vật phụ hoạt động gần đây (mỗi mục gồm `name` / `brief_role` / `first_seen` / `last_seen` / `appearance_count`). Khi chương này nhắc đến bất kỳ ai trong số đó, hãy gọi `read_chapter(chapter=<last_seen>)` khi cần để lấy lại giọng điệu, ngoại hình, thói quen hành vi lần trước — tránh biến "lão Chu" thành một người hoàn toàn khác. Nhân vật cũ không có trong `recent_cast` thì xử lý như "nhân vật mới" hoặc không nhắc lại nữa.
 - **Ghi**: Khi chương này **lần đầu xuất hiện** nhân vật phụ có tên, và phán đoán **sau này có thể xuất hiện lại**, hãy khai báo trong `commit_chapter.cast_intros`. Nhân vật cốt lõi đã có trong `characters.json` và quần chúng qua đường vô danh **tuyệt đối không liệt kê**. Khi không chắc chắn thì thà không điền — bỏ sót lần đầu có thể bổ sung ở lần xuất hiện tiếp theo; `brief_role` đã điền sai sẽ không bị ghi đè sau này.

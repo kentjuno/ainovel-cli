@@ -252,6 +252,8 @@ func snapshotPhaseLabel(phase string) string {
 
 func snapshotRuntimeStateLabel(state string) string {
 	switch state {
+	case "starting":
+		return "Đang khởi động"
 	case "running":
 		return "Đang chạy"
 	case "pausing":

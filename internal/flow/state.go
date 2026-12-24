@@ -46,6 +46,12 @@ func LoadState(store *storepkg.Store) (State, error) {
 	}
 
 	s.LastCompleted = progress.LatestCompleted()
+	if len(progress.PendingRewrites) == 0 {
+		s.ReviewRecheck, err = store.World.LoadPendingReviewRecheck()
+		if err != nil {
+			return s, fmt.Errorf("load review recheck: %w", err)
+		}
+	}
 
 	// 返工队首若还没有 chapter_contract，先让规划师补一份再派 writer。
 	// 读失败按"已有指令"处理：这是引导性分支，不能让一次读盘失败卡住返工。

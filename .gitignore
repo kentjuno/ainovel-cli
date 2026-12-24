@@ -54,3 +54,4 @@ config/
 scratch/
 config-laptop/
 workspace-laptop/
+ainovel.db

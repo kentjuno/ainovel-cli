@@ -58,6 +58,7 @@ var setupProviders = []setupProvider{
 	{name: "qwen", label: "Alibaba Qwen (DashScope)", baseURL: ""},
 	{name: "glm", label: "Zhipu GLM", baseURL: ""},
 	{name: "grok", label: "xAI Grok", baseURL: ""},
+	{name: "mimo", label: "Xiaomi MiMo"},
 	{name: "bedrock", label: "AWS Bedrock", apiKeyOptional: true},
 	{name: "custom", label: "Custom Proxy (Proxy / API tùy chỉnh)", needType: true, apiKeyOptional: true},
 }

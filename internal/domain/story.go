@@ -146,8 +146,8 @@ type WorldRule struct {
 // RenumberVolumes 按位置重排卷与弧的序号，从 1 开始。
 //
 // 规划模型写 index 时并不可靠：常见从 0 起算，甚至给同一卷内每个弧都写 0。
-// 而 ExpandArc / ArcScope 是按 index 值查找的，重复或 0 值会让弧永远无法寻址——
-// 症状要到几步之后 expand_arc 报「参数无效」才浮现，且报错完全指错方向。
+// 而 ArcScope 是按 index 值查找的，重复或 0 值会让弧永远无法寻址——
+// 症状要到几步之后 才以「找不到弧」浮现，且报错完全指错方向。
 //
 // 数组顺序才是事实，index 只是它的名字，因此在落盘前统一以位置改写。
 func RenumberVolumes(volumes []VolumeOutline) {
@@ -247,7 +247,7 @@ const maxArcChapters = 8
 // 返回空串表示通过。
 //
 // chapters 取"详细章节数"与"骨架预估章数"的较大者：骨架阶段就写下 estimated=20 的弧，
-// 到 expand_arc 时必然撞上同一道墙，而那已是二十章之后——结构问题要在结构落盘时就报。
+// 到 expand_next_arc 时必然撞上同一道墙，而那已是二十章之后——结构问题要在结构落盘时就报。
 func OversizedArc(label string, chapters int) string {
 	if chapters <= maxArcChapters {
 		return ""

@@ -55,7 +55,7 @@ UI、诊断、事件日志都是从事件流 / 只读工件投影出来的被动
 - **Checkpoint** — step 级推进记录（plan / draft / commit / review / arc_summary）
 - **Artifact** — 章节正文、大纲、角色、摘要等产物
 
-不引入 WorkflowInstance / TaskInstance / Command 等抽象。附属事实（大纲反馈池、机械违规记录、裁定审计）同样是扁平 jsonl，各有唯一生产者与消费者。
+不引入 WorkflowInstance / TaskInstance / Command 等抽象。需要持久化的附属事实（大纲反馈池、裁定审计）同样是扁平 jsonl，各有唯一生产者与消费者；可由章节记录重建的视图不重复落盘。
 
 ### 2.5 四铁律
 
@@ -165,7 +165,7 @@ Artifact 在 `store/outline.go` `drafts.go` `summaries.go` `characters.go` `worl
 - **Decisions**（`meta/decisions.jsonl`）：每次 Arbiter 裁定的审计记录（facts+input+decision），可离线重放；**不是恢复数据源**（恢复只依赖 Progress/Checkpoint/RunMeta）。
 - **增长型世界事实**：时间线与角色状态变化分别以 `timeline.jsonl`、`meta/state_changes.jsonl` 追加；进程内维护去重索引，正常提交只写本章增量。旧版 JSON 数组在下一次追加时按“先原子写新日志、后删除旧文件”的幂等协议迁移，`timeline.md` 是可重建的人类可读投影。
 - **大纲反馈池**（`meta/outline_feedback.jsonl`）：writer 的普通反馈在下一次结构操作中消费；外部正文修订若影响剧情，则在继续写作前优先交给 architect，处理后清空。
-- **机械违规记录**（`meta/rule_violations.jsonl`）：commit 时按 user_rules 检查的结果，editor 评审经 `novel_context(chapter=N)` 消费；best-effort 质量元数据，非与提交同级强一致。
+- **机械违规视图**：`novel_context(chapter=N)` 按章节接纳正文与当前 `user_rules` 即时计算，供 editor 消费；不维护可能与正文或规则失同步的独立工件。
 
 ### 4.4 分层大纲与完本收敛（收官卷）
 
@@ -186,11 +186,11 @@ Artifact 在 `store/outline.go` `drafts.go` `summaries.go` `characters.go` `worl
 
 ### 5.1 读类工具
 
-`novel_context(scope)` / `read_chapter(n)` —— 任何时候可调用，不依赖前置状态，返回数据足够 LLM 独立决策。`novel_context(chapter=N)` 额外注入该章机械违规（如有）；architect 路径注入已完成卷/当前卷弧摘要、角色快照、大纲反馈池与 foundation 状态。扩弧时，已发生内容是事实，骨架只是计划；Architect 可在 `expand_arc` 中同步修订目标弧的 title/goal 并展开章节。
+`novel_context(scope)` / `read_chapter(n)` —— 任何时候可调用，不依赖前置状态，返回数据足够 LLM 独立决策。`novel_context(chapter=N)` 额外注入该章机械违规（如有）；architect 路径注入已完成卷/当前卷弧摘要、角色快照、大纲反馈池与 foundation 状态。长篇规划概览只携带当前弧章节，其余卷弧保留结构骨架；用 `novel_context(volume=V, arc=A)` 精确读取时，已展开弧返回章节详情，未展开弧返回骨架目标。扩弧时，已发生内容是事实，骨架只是计划；Architect 用 `expand_next_arc` 同步修订下一骨架弧的 title/goal 并展开章节，目标位置由系统确定。
 
 ### 5.2 写类工具（单文件原子 + 分级恢复语义）
 
-单文件写入原子；跨文件步骤不承诺数据库式原子性。`commit_chapter` 的普通提交与返工提交共用 `PendingCommit`，按“完整意图 → artifact/状态 → Progress → checkpoint → 清除意图”推进；恢复只使用首次落盘的规范化 payload 与正文快照，禁止采用重启后模型重新生成的参数或被覆盖的 draft。`expand_arc` / `append_volume` 等结构操作没有持久化意图，只承诺同一参数的幂等重放、派生视图修复和错误显式返回。
+单文件写入原子；跨文件步骤不承诺数据库式原子性。`commit_chapter` 的普通提交与返工提交共用 `PendingCommit`，按“完整意图 → artifact/状态 → Progress → checkpoint → 清除意图”推进；恢复只使用首次落盘的规范化 payload 与正文快照，禁止采用重启后模型重新生成的参数或被覆盖的 draft。`expand_next_arc` / `append_volume` 等结构操作没有持久化意图，只承诺同一参数的幂等重放、派生视图修复和错误显式返回。
 
 | 工具 | Artifact | Step |
 |---|---|---|
@@ -201,11 +201,40 @@ Artifact 在 `store/outline.go` `drafts.go` `summaries.go` `characters.go` `worl
 | `check_consistency` | 无（只读，inline 返回） | consistency_check |
 | `commit_chapter` | chapters/chXX.md + Progress（+ 反馈池/违规记录 best-effort） | commit |
 | `save_review` | reviews/chXX.json（global 为 chXX-global.json） | review |
+| `save_review_check` | 原评审内的 recheck.result | review_check |
 | `save_arc_summary` | summaries/arc-vNNaNN.json | arc_summary |
 | `save_volume_summary` | summaries/vol-vNN.json | volume_summary |
-| `save_foundation` | foundation/*.json（expand_arc/append_volume/update_compass 成功即消费反馈池） | premise / outline / layered_outline / characters / world_rules / expand_arc / append_volume / update_compass / complete_book |
+| `save_foundation` | foundation/*.json（append_volume/update_compass 成功即消费反馈池） | premise / outline / layered_outline / characters / world_rules / append_volume / update_compass / complete_book |
+| `expand_next_arc` | layered_outline.json（成功即消费反馈池） | 系统定位下一骨架弧；模型仅提交 title / goal / chapters |
 
 `commit_chapter` 承担弧/卷/全书完成检测，返回结构化事实；`save_review` 不做文学阈值裁定，只校验审阅事实并把 Editor 给出的 verdict 原子映射为 Flow 与返工队列。
+`accept` 不得同时包含 `critical/error`；矛盾组合会要求 Editor 修正结论或严重度，不自动修改 `requires_change` 或扩大返工范围。
+
+`save_review` 自动从已接纳的章节记录采集 `basis`，按章保存 `chapter / revision / content_sha256`，
+单章评审覆盖该章，弧评审覆盖本弧，全局评审覆盖截至评审终点的已完成章节。
+`save_review_check` 在 `recheck.result.basis` 单独保存修改章的复核版本；保存重试沿用原快照。
+版本仅用于审计溯源，不注入模型上下文，也不参与 `HasArcReview`、路由或自动复审判断。
+旧评审和旧复核缺少 `basis` 表示版本未知，不追溯补填；新保存时接纳记录缺失或损坏则报错。
+
+内部返工的正文变化会在覆盖终稿前失效**所在弧**的摘要、角色快照和风格规则，以及所属卷摘要；
+其他弧/卷保留，纯标题和换行格式变化不触发重建。失效沿用 `PendingCommit` 恢复协议，
+返工队列与单次复核完成后，由已有聚合路由重建缺失工件，不删除原评审或重启整轮评分。
+原评审通过 `revised_chapters` 记录改后版本，未被同版本 `recheck.result.basis` 覆盖的修改在诊断中
+标明尚未复核；完本表示写作与聚合收尾完成，不代表这些修改已重新验收。
+自动完本和显式 `complete_book` 都等待聚合重建完成；重开书仍按结构完整收尾，避免旧长线阻塞。
+弧风格规则另存于 `meta/style_rules/vNNaNN.json`，重建旧弧只更新本弧规则，不覆盖后续弧的当前规则，
+保存重试仍核对本弧工件并保留不同内容的覆盖保护。
+
+新增审阅只追加返工要求：保留 `PendingRewrites` 既有顺序和理由，去重追加新章节，不能隐式取消尚未完成的任务。
+审阅通过也不会清空旧队列；只有实际完成相应章节或显式取消任务才能出队。
+
+评审引起的正文返工在覆盖终稿前登记到原评审的 `recheck.chapters`；纯标题修改不登记。
+整批 `PendingRewrites` 排空后，Router 在摘要和续写之前派发一次定向复核：只回读修改章，
+核对原评审要求修复的问题，通过 `save_review_check` 保存结论，不重新做全量评分。
+`recheck.result` 存在即不再自动复核；未解决项保留原问题序号与当前正文证据，诊断显示告警，
+不追加下一轮返工。复核状态持久化于原评审，重启沿用；待复核时不得提前标记全书完结。
+跨章不可逆事实与跨弧推进检查并入原有 Editor 评审；最近评审的简要问题与复核结果随现有
+Architect 上下文传递，在自然扩弧/续卷时吸收，不另派检查任务。
 
 `edit_chapter` 是 `agentcore.EditTool` 的薄封装，仅允许编辑已完成且位于 `PendingRewrites` 的章节；新章初稿需通过 `draft_chapter(mode="write")` 整章覆盖。
 
@@ -237,7 +266,7 @@ Artifact 在 `store/outline.go` `drafts.go` `summaries.go` `characters.go` `worl
 
 `agents.BuildWorkers`（`internal/agents/build.go`）把三类 Worker 装配为一个 `subagent.Runner`：Engine 直接调用 `Run(agent, task)`，每次调用是一个完整的 `agentcore.AgentLoop`（独立 context、独立模型、独立重试）。全部装配一次生效：角色模型 + failover、prompt cache key（每 spawn 自增 #seq）、ThinkingLevel、UsageRecorder/SessionLogger（OnMessage）、Writer ContextManagerFactory（窗口随 /model 切换自动重建）、RestorePack、StopGuardFactory、StopAfterTools。
 
-Worker 进度中继走 **ctx 的 ToolProgress 回调**：Engine 以 `agentcore.WithToolProgress(ctx, relay)` 调 `Runner.Run`，子代理的工具调用/流式正文/thinking/retry/context 事件经 relay 进入 observer——与 Coordinator 时代同一 ProgressPayload 形态，观察层复用。
+Worker 进度由两类事实投影：`AgentLoop` 原始事件界定模型响应生命周期，`ToolProgress` 中继工具执行、流式正文、thinking、retry 与 context。模型生成工具参数归于 MODEL，只有真正进入 `ToolExecStart` 后才计入 TOOL。
 
 ```
 Engine ── Runner.Run(agent, task) ──▶ architect_short/long · writer · editor
@@ -265,7 +294,7 @@ Worker 之间不直接通信，所有信息流经 Store 中的结构化工件：
 
 | 层 | 落点 | 作用 |
 |---|---|---|
-| `StopAfterTools` / `StopAfterToolResult` | `agents/build.go` SubAgentConfig | 关键工具成功即退出 Worker run（终态退出仍咨询 StopGuard，见契约测试）。Writer `commit_chapter` 命中即停；Editor 的 `save_review`/`save_arc_summary`/`save_volume_summary`、Architect 弧/卷收尾走 `StopAfterToolResult` |
+| `StopAfterTools` / `StopAfterToolResult` | `agents/build.go` SubAgentConfig | 关键工具成功即退出 Worker run（终态退出仍咨询 StopGuard，见契约测试）。Writer `commit_chapter` 命中即停；Editor 的 `save_review`/`save_review_check`/`save_arc_summary`/`save_volume_summary`、Architect 弧/卷收尾走 `StopAfterToolResult` |
 | `CheckpointDeltaGuard` | `agents/guard/subagent_guards.go` | 以 baseline checkpoint 为分界，本轮结束前必须看到对应 step 的新 checkpoint，否则拒绝 `end_turn`；连续拦 3 次升级 terminate（弱模型死循环兜底）。Editor 的 guard 任务感知：被派生成摘要时仅复核不算完成 |
 | 工具内联 `next_step` | 各工具返回值字段 | 每个事实自带"下一步建议"，LLM 看到事实就知道下一步 |
 | 工具内归属/前置检查 | `edit_chapter` `commit_chapter` 等 | 数据层物理拦截：初稿定点编辑、改未入队的已完成章、空提交均被拒，`ConcurrencySafe=false` 阻止并发竞态 |
@@ -290,7 +319,7 @@ writer.md 只承担：执行协议、断点续跑认知模型、章节契约解�
 2. **历史 append-only** — 消息只追加不改写；上下文压缩是"付一次全 miss 换窗口"的显式交易，投影必须 `CommitOnProject`
 3. **动态内容进尾部** — 信封/指令全部尾部追加，永不回写早期消息
 
-配置为「一书一基、一角色一名、一会话一键」：OpenAI 系 `PromptCacheKey = nvl-<书哈希>-<角色>#<spawn序号>` 做路由亲和（默认只对官方端发送，中转可显式开启）；Claude 系 `CacheLastMessage: "ephemeral"` 滚动断点 + system 地板断点。**闩锁红线**：一切进缓存键的量会话内首算即冻结，宁陈旧不破缓存。断裂检测（`host/usage.go noteCacheBreak`）纯观测不修复，计数进 `usage.json cache_breaks` 与 TUI 缓存面板。
+配置为「一书一基、一角色一名、一会话一键」：OpenAI 系 `PromptCacheKey = nvl-<书哈希>-<角色>#<spawn序号>` 做路由亲和（默认只对官方端发送，中转可显式开启）；Claude 系 `CacheLastMessage: "ephemeral"` 滚动断点 + system 地板断点。Worker 始终声明缓存意图，OpenAI 客户端在请求边界移除显式断点，默认使用自动缓存，避免部分模型拒绝 `prompt_cache_breakpoint` 或 Responses 工具结果在本地校验失败。策略随实际客户端切换，覆盖 `/model`、配置更新及 fallback（见 `docs/prompt-cache-design.md` §7.3）。**闩锁红线**：一切进缓存键的量会话内首算即冻结，宁陈旧不破缓存。断裂检测（`host/usage.go noteCacheBreak`）纯观测不修复，计数进 `usage.json cache_breaks` 与 TUI 缓存面板。
 
 ---
 

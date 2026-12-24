@@ -38,10 +38,10 @@
 2. `internal/tools/novel_context`
    负责把小说项目中的结构化数据装配成当前轮可用上下文。
 
-3. `internal/orchestrator/store_summary_*`
+3. `internal/agents/ctxpack`
    负责 Writer 专用的 store-based 快速压缩。
 
-4. `internal/orchestrator/writer_restore.go`
+4. `internal/agents/ctxpack/restore.go`
    负责在 `FullSummary` 之后追加一份压缩后恢复包，确保 Writer 能继续写。
 
 ### 2.2 数据流
@@ -81,20 +81,23 @@
 
 ### 3.2 项目侧接线
 
-- `internal/orchestrator/agents.go`
+- `internal/agents/build.go`
+- `internal/agents/context_manager.go`
+- `internal/agents/architect_context.go`
+- `internal/agents/editor_context.go`
 
 作用：
 
-- 组装 Writer 的 `ContextManager`（Coordinator 已于 2026-07-12 退役，见 docs/engine-arbiter.md）
-- 给 Writer 注入额外的 `StoreSummaryCompact`
-- 给 Writer 配置小说定制的 `FullSummary` prompt
-- 给 Writer 配置 `writerRestorePack`
+- `build.go` 给 Writer / Architect / Editor 各挂一个 `ContextManagerFactory`，每次运行按当前模型窗口重建
+- `context_manager.go` 提供统一的 `newContextManager`，以及 Architect / Editor 共用的 `roleContextProfile`
+- `architect_context.go` / `editor_context.go` 只放各自的摘要 prompt 和档案参数
+- Writer 额外挂 `StoreSummaryCompact` 与 restore pack，见 3.3
 
 ### 3.3 项目侧压缩与恢复
 
-- `internal/orchestrator/store_summary_strategy.go`
-- `internal/orchestrator/store_summary_builder.go`
-- `internal/orchestrator/writer_restore.go`
+- `internal/agents/ctxpack/strategy.go`
+- `internal/agents/ctxpack/builder.go`
+- `internal/agents/ctxpack/restore.go`
 
 作用：
 
@@ -126,19 +129,19 @@
 
 ### 3.6 可观测性
 
-- `internal/orchestrator/run.go`
-- `internal/orchestrator/runtime.go`
+- `internal/agents/context_manager.go`（`contextRewriteCallback`）
 - `internal/entry/tui/panels.go`
+- `internal/entry/tui/layout.go`
 
 作用：
 
-- 记录上下文重写事件
+- 三个角色共用同一个重写回调，按 `agent` 字段区分，写入 slog
 - 输出策略名称、token 变化、消息保留量
 - 让 TUI 能看到当前上下文是 `projected` 还是 `compacted`
 
 ## 4. ContextManager 是怎么组装的
 
-Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重建）。Coordinator 退役前走同一工厂，其配置在下表保留作历史对照。
+三个 Worker 都走 `newContextManager`，由各自的 `ContextManagerFactory` 在每次运行时按当前模型窗口重建（`/model` 切换后自动跟随）。Writer 的配置直接写在 `build.go`；Architect / Editor 共用 `roleContextProfile`，只差摘要 prompt 和保留的读取次数。
 
 当前 `contextManagerConfig` 的关键参数：
 
@@ -146,46 +149,57 @@ Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重�
   模型总上下文窗口。
 
 - `ReserveTokens`
-  给模型输出预留的 token。
+  触发压缩前保留的余量，统一由 `bootstrap.CompactReserveTokens` 计算：窗口的 15%，不低于 8000。
 
-- `KeepRecentTokens`
-  压缩时尽量保留的最近消息尾部预算。
+- `CommitProjected`
+  压缩结果是否提交为新基线。三个角色都为 true，避免后续轮次反复改写请求前缀、打穿提示词缓存。
 
 - `ToolMicrocompact`
   工具结果微压缩配置。
 
 - `ExtraStrategies`
-  项目侧额外压缩策略。当前 Writer 用来挂 `StoreSummaryCompact`。
+  项目侧额外压缩策略。当前只有 Writer 挂 `StoreSummaryCompact`。
 
 - `Summary`
-  `FullSummary` 的配置，包括自定义 prompt 和 post-summary hook。
+  `FullSummary` 的配置，包括角色专属 prompt 和 post-summary hook。
 
-当前实际配置值：
+当前实际配置：
 
-| 参数 | Writer | Coordinator（已退役，历史对照） |
-|------|--------|-------------|
-| ReserveTokens | 16,384 | 32,000 |
-| KeepRecentTokens | 20,000 | 30,000 |
-| CommitOnProject | false | true |
-| IdleThreshold | 5min | 无 |
-| ExtraStrategies | StoreSummaryCompact | 无 |
-| 自定义 Summary Prompt | 小说叙事版 | 默认(代码助手版) |
+| 参数 | Writer | Architect | Editor |
+|------|--------|-----------|--------|
+| 微压缩范围 | 全部工具结果 | 仅 `novel_context` | 仅 `novel_context` |
+| 微压缩保留最近 | 5 条 | 3 条 | 2 条 |
+| 微压缩下限 | 200 token | 200 token | 200 token |
+| ExtraStrategies | StoreSummaryCompact（尾部保留 20,000 token） | 无 | 无 |
+| Summary prompt | 小说叙事版（ctxpack） | 规划检查点版 | 审阅检查点版 |
+| PostSummaryHook | writerRestorePack | 无 | 无 |
 
-压缩触发阈值 = `ContextWindow - ReserveTokens`。例如窗口 128K 时，Writer 在 ~112K 触发。
+压缩触发阈值 = `ContextWindow - ReserveTokens`。例如窗口 200K 时在 170K 触发，窗口 128K 时在约 109K 触发。
 
-当前 Writer 的策略管线顺序是：
+切点按完整工具组对齐（`agentcore/context.FindCutPoint`）：倒数 token 落在工具结果上时，退回到发起它的 assistant 调用，整组留在尾部。Worker 一次运行只有一条任务消息、其余全是工具组，旧的"向前找 user 边界"逻辑在这种形态下会一路走到末尾放弃，等于从不压缩。
+
+当前策略管线顺序：
+
+Writer：
 
 1. `ToolResultMicrocompact`
-2. `LightTrim`
-3. `StoreSummaryCompact`
-4. `FullSummary`
+2. `StoreSummaryCompact`
+3. `FullSummary`
+
+Architect / Editor：
+
+1. `ToolResultMicrocompact`
+2. `FullSummary`
 
 这个顺序有明确含义：
 
 - 先用最便宜的办法清理工具噪音
-- 再裁剪超长文本块
-- 如果 store 数据够，直接做零 LLM 的结构化压缩
+- Writer 如果 store 数据够，直接做零 LLM 的结构化压缩
 - 最后才退到 LLM 摘要
+
+Architect / Editor 只清理旧的 `novel_context` 读取结果：这些数据都在 store 里，需要时可以重读。而 `save_*` 等写工具结果和 `read_chapter` 的章节原文是当前任务的事实与证据，不做微压缩，只在最终 `FullSummary` 时进入摘要。
+
+`novel_context` 工具本身不按固定字节预算裁剪分区：它只做与任务相关的语义选择（聚焦弧、最近窗口、活跃伏笔），体积由各 Worker 按真实模型窗口管理。一个超过就报错的工具层上限对用户没有任何可操作性，而窗口是用户可以在配置里写明的。
 
 ## 5. 每个策略的作用
 
@@ -205,19 +219,17 @@ Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重�
 - 工具返回内容通常体积大、信息密度低
 - 很多旧工具结果只是“过程噪音”，不是小说记忆
 
-当前 Writer 的配置特点：
+当前配置特点：
 
-- 设置了 `IdleThreshold = 5m`
-
-这意味着：
-
-- 如果最近 assistant 消息已经闲置超过阈值
-- 会更激进地减少保留的旧工具结果数量
+- Writer 对所有工具结果生效，保留最近 5 条
+- Architect / Editor 只对 `novel_context` 生效，分别保留最近 3 条和 2 条；相同参数的重复读取只保护最新一次
+- 低于 200 token 的小结果不清理，它们通常是状态迁移的唯一记录
 
 适用场景：
 
-- 多轮 `novel_context`
-- 多轮 read / check / draft 工具之后
+- Writer 多轮 read / check / draft 工具之后
+- 长篇 Architect 按卷弧多次聚焦读取 `novel_context`
+- Editor 审阅一段范围时逐章读取 `novel_context`
 
 ### 5.2 LightTrim
 
@@ -240,12 +252,14 @@ Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重�
 
 - 单条消息过长，但还不需要整段历史做 summary
 
+当前状态：agentcore 提供，但本项目没有接入任何 Worker 管线。它会跳过最近几条消息，且对文本块掐头去尾硬截，用在 `novel_context` 这类 JSON 结果上会破坏结构，微压缩整条清掉再重读更合适。
+
 ### 5.3 StoreSummaryCompact
 
 实现位置：
 
-- `internal/orchestrator/store_summary_strategy.go`
-- `internal/orchestrator/store_summary_builder.go`
+- `internal/agents/ctxpack/strategy.go`
+- `internal/agents/ctxpack/builder.go`
 
 作用：
 
@@ -254,6 +268,8 @@ Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重�
 - 不调用 LLM
 
 它不是对话摘要，而是“结构化记忆替换”。
+
+"当前任务"是 Writer 所有摘要格式的固定一节：store 摘要和 LLM 摘要（`WriterSummaryPrompt`）都带，首次压缩取自首条 user 消息，之后从上一份摘要按下一个标题解析取回，两种摘要交替出现也不丢。store 只有小说事实，没有本次任务，不这样做会出现"知道小说状态，却忘了这次要做什么"。
 
 当前保留的核心数据包括：
 
@@ -285,7 +301,7 @@ Writer 走 `newContextManager`（每次 spawn 由工厂按当前模型窗口重�
 为什么只给 Writer 用：
 
 - 这是小说业务策略，不是通用框架策略
-- Editor / Architect 的上下文模式不同（单次任务，窗口压力小）
+- 它围绕写章工作态（章节计划、当前大纲、待修问题）构建；Architect / Editor 是单任务、多次读取的模式，旧的 `novel_context` 结果直接清掉重读即可，不需要用 store 替换历史
 - 先在最需要连续创作记忆的 Writer 上验证最合理
 
 ### 5.4 FullSummary
@@ -305,6 +321,7 @@ Writer 与默认代码助手不同的地方：
 
 - Writer 使用了自定义 summary prompt
 - 摘要内容明确要求保留：
+  - 当前任务（原样）
   - 当前进度
   - 角色即时状态
   - 活跃伏笔与线索
@@ -313,6 +330,13 @@ Writer 与默认代码助手不同的地方：
   - 关键决策
   - 下一步
   - 关键上下文
+
+Architect / Editor 各有一套检查点式 prompt（`architect_context.go` / `editor_context.go`）：
+
+- Architect 摘要保留：当前任务、硬性约束、已确认事实、规划决策、待处理事项、下一步；并要求区分已落盘结果与尚未保存的提议
+- Editor 摘要保留：当前任务、授权与验收约束、已读证据（按章节号）、当前发现、工具进度、下一步；并禁止声称读过未读章节
+
+两者都不挂 restore pack：压缩后模型可以重新调用 `novel_context` / `read_chapter` 取回事实与原文。代价是 Editor 在整卷摘要这类长任务里，早期章节的原文引证会经过一次摘要，精度低于直接引用。
 
 价值：
 
@@ -368,7 +392,7 @@ Writer 与默认代码助手不同的地方：
 - `EstimateTokens`（单条消息）
 - `EstimateTotal`（消息列表）
 - `EstimateContextTokens`（混合估算：LLM 上报 Usage + 尾部消息估算）
-- `store_summary_builder.go` 中的预算裁剪
+- `ctxpack/builder.go` 中的预算裁剪
 
 注意：ToolCall 的 args 是 JSON（ASCII 主导），仍使用 `bytes/4`，不受 CJK 调整影响。
 
@@ -392,7 +416,7 @@ Writer 与默认代码助手不同的地方：
 
 实现位置：
 
-- `internal/orchestrator/writer_restore.go`
+- `internal/agents/ctxpack/restore.go`
 
 职责：
 
@@ -411,7 +435,7 @@ Writer 与默认代码助手不同的地方：
 - `FullSummary` 即使做得再好，也可能遗漏 store 中的精确信息
 - 所以 restore pack 作为最后一道保险
 
-现在这两者已经共用 `store_summary_builder.go`，避免口径漂移。
+现在这两者已经共用 `ctxpack/builder.go`，避免口径漂移。
 
 ## 7. novel_context 的作用
 
@@ -448,6 +472,14 @@ Writer 与默认代码助手不同的地方：
 
 - 它决定了每一轮真正“喂给模型”的结构化小说上下文
 - `StoreSummaryCompact` 不是调用它本身，但和它复用同类数据来源与装配思路
+
+分层书的章节上下文以 `chapter=N` 的大纲位置为准，不能以全书 `Progress.CurrentVolume/CurrentArc`
+替代目标章的位置；完本返工时两者通常不同。角色快照只使用目标章之前已结束弧的最近一份，
+没有历史快照时回到初始角色设定。卷摘要仅包含目标卷之前的卷，弧摘要仅包含目标弧之前的弧。
+
+文风规则只有来源弧早于目标弧时才可继承。旧项目仅保存最新一份规则，若其来源为目标弧、
+未来弧或来源不明，则不把它作为当前规则，而从目标章之前已提交的正文提取风格锚点和对话参考；
+首章没有前文时省略这些参考。压缩摘要与恢复包同样遵守目标章的边界；全书级风格统计仍用于整体纠偏。
 
 ## 8. ContextProfile 与 MemoryPolicy
 
@@ -531,9 +563,9 @@ handoff pack 会记录：
 
 实现位置：
 
-- `internal/orchestrator/run.go`
+- `internal/agents/context_manager.go`
 
-每次上下文重写都会通过 `contextRewriteCallback` 输出：
+每次上下文重写都会通过 `contextRewriteCallback` 写入 slog，`agent` 字段为 `writer` / `architect` / `editor`，其余字段：
 
 - `reason`
 - `strategy`
@@ -596,13 +628,13 @@ Scope 的中文标签：
 先看：
 
 - `novel_context` 是否稳定注入 `chapter_plan`
-- `store_summary_builder.go` 是否拿到 `chapterPlan`
+- `ctxpack/builder.go` 是否拿到 `chapterPlan`
 - `writerRestorePack` 是否刷新
 
 重点文件：
 
 - `internal/tools/novel_context_builders.go`
-- `internal/orchestrator/store_summary_builder.go`
+- `internal/agents/ctxpack/builder.go`
 - `internal/orchestrator/session.go`
 
 #### 场景 2：压缩后丢角色状态/伏笔
@@ -611,7 +643,7 @@ Scope 的中文标签：
 
 - `LoadLatestSnapshots`
 - `LoadActiveForeshadow`
-- `store_summary_builder.go`
+- `ctxpack/builder.go`
 - Writer summary prompt 是否被覆盖
 
 #### 场景 3：压缩频繁但总是不命中 store_summary
@@ -636,7 +668,13 @@ Scope 的中文标签：
 先看：
 
 - `ToolResultMicrocompact` 是否命中
-- `IdleThreshold` 是否生效
+- slog 中 `agent=writer|architect|editor` 的上下文重写事件，`strategy` 是 `tool_result_microcompact` 还是 `full_summary`
+
+#### 场景 6：单次 `novel_context` 就撑爆窗口
+
+先看：
+
+- 启动日志里该角色的上下文窗口来源。自定义代理下未登记的模型会兜底到 200K；实际窗口更小的模型要在 `providers.<name>.models[].context_window` 写明真实值，压缩才会按真实窗口触发
 
 ## 11. 当前实现的取舍
 
@@ -653,6 +691,7 @@ Scope 的中文标签：
 2. 第一章不会命中 store-based compact
 3. store 数据不足时仍然回退到 `FullSummary`
 4. `writerRestorePack` 是追加式补偿，不替代 `FullSummary`
+5. Architect / Editor 只有微压缩加 `FullSummary`，没有 store-based compact 和 restore pack
 
 这些限制不是缺陷，而是当前阶段为了控制复杂度做的边界。
 
@@ -665,5 +704,5 @@ Scope 的中文标签：
 如果你后续要改这套系统，优先守住下面三条：
 
 1. 不要让 Writer 的关键记忆再次只依赖聊天历史。
-2. 不要让 `store_summary` 和 `writer_restore` 口径分叉。
+2. 不要让 `ctxpack` 的 strategy 和 restore 口径分叉。
 3. 出现连续性问题时，先查结构化工件有没有进入上下文，再决定是否改 prompt。

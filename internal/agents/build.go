@@ -44,6 +44,9 @@ func promptCacheBase(bookDir string) string {
 // 短暂网络抖动可以在 Worker 内安全重试，不会重放工具副作用。
 const subagentMaxRetries = 7
 
+// cacheControlEphemeral 是显式缓存断点的默认 TTL 档（provider 默认 5m）。
+const cacheControlEphemeral = "ephemeral"
+
 // UsageRecorder 是 BuildWorkers 可选的用量回调；签名与 OnMessage 一致，
 // 每条 agent 消息都会调一次，由 Host 层负责聚合。task 是本次 spawn 的任务文本
 // 作为会话身份，供缓存链断裂检测按会话重置基线。
@@ -104,7 +107,7 @@ func resolvedRoleThinking(model agentcore.ChatModel, cfg bootstrap.Config, role 
 // 调用的 subagent.Runner。Engine 直接调用其类型化入口，无 LLM 工具层
 // (docs/engine-rfc.md §1)。
 // 返回 Runner、WriterRestorePack 与 ApplyThinking(运行时 /model 联动各角色推理强度;
-// writer/architect/editor 的 ContextManager 走工厂自动重建)。
+// 各 Worker 的 ContextManager 走工厂自动重建)。
 // onGuardBlock 可选(nil 安全):各 Worker StopGuard 的拦截/升级审计回调。
 func BuildWorkers(
 	cfg bootstrap.Config,
@@ -130,6 +133,8 @@ func BuildWorkers(
 		tools.NewResolveOutlineFeedbackTool(store),
 		tools.NewAuditFoundationTool(store),
 	}
+	architectLongTools := append([]agentcore.Tool(nil), architectTools...)
+	architectLongTools = append(architectLongTools, tools.NewExpandNextArcTool(store))
 	writerTools := []agentcore.Tool{
 		contextTool,
 		readChapter,
@@ -143,6 +148,7 @@ func BuildWorkers(
 		contextTool,
 		readChapter,
 		tools.NewSaveReviewTool(store),
+		tools.NewSaveReviewCheckTool(store),
 		tools.NewSaveArcSummaryTool(store),
 		tools.NewSaveVolumeSummaryTool(store),
 	}
@@ -163,10 +169,18 @@ func BuildWorkers(
 	writerModel := models.ForRoleWithFailover("writer", reportFailover)
 	editorModel := models.ForRoleWithFailover("editor", reportFailover)
 
-	// Writer 的 ContextManager 由工厂每次调用重建，窗口随模型 swap 动态跟随（见下方工厂）。
+	// ContextManager 由工厂每次调用重建，窗口随模型 swap 动态跟随（见下方工厂）。
+	architectProvider, architectModelName, _ := models.CurrentSelection("architect")
+	architectContextWindow, architectSource := cfg.ResolveContextWindow(architectProvider, architectModelName)
+	bootstrap.LogContextWindowChoice("architect", architectModelName, architectContextWindow, architectSource)
+
 	writerProvider, writerModelName, _ := models.CurrentSelection("writer")
 	writerContextWindow, writerSource := cfg.ResolveContextWindow(writerProvider, writerModelName)
 	bootstrap.LogContextWindowChoice("writer", writerModelName, writerContextWindow, writerSource)
+
+	editorProvider, editorModelName, _ := models.CurrentSelection("editor")
+	editorContextWindow, editorSource := cfg.ResolveContextWindow(editorProvider, editorModelName)
+	bootstrap.LogContextWindowChoice("editor", editorModelName, editorContextWindow, editorSource)
 
 	// modelLookup 写入 session 时给每条 assistant 消息附 _meta:{provider,model}，
 	// 让 replay 不再依赖"当前 ModelSet"来反推历史 cost，运行中切换模型也能精确算。
@@ -186,44 +200,54 @@ func BuildWorkers(
 	// 提示词缓存：一书一基、一角色一名、一会话一键（subagent spawn 追加 #seq）。
 	// OpenAI 系用 prompt_cache_key 做路由亲和；Claude 系用 cache_control 滚动断点
 	//（system 地板 + 末消息尖端）。provider 不支持时由 agentcore 按能力静默丢弃，
-	// 多轮会话下读缓存收益恒为正，故不设开关。
+	// Worker 始终保留缓存意图；OpenAI 的断点兼容由实际模型客户端处理，
+	// 避免 /model 或 fallback 切换 provider 后仍沿用启动时的策略。
 	cacheBase := promptCacheBase(store.Dir())
 
 	architectStopGuardFactory := func(_, _ string) agentcore.StopGuard {
 		return guard.NewArchitectStopGuard(store, onGuardBlock)
 	}
+	// Architect / Editor 的 ContextManager 每次运行按当前模型重建，窗口随模型 swap 跟随。
+	roleContextFactory := func(profile roleContextProfile) func(agentcore.ChatModel) agentcore.ContextManager {
+		return func(model agentcore.ChatModel) agentcore.ContextManager {
+			window, _ := models.ResolveContextWindow(bootstrap.ModelProvider(model), bootstrap.ModelName(model))
+			return newRoleContextManager(profile, model, window, contextTool.Name())
+		}
+	}
 	architectThinking, _ := ResolveThinkingForModel(architectModel, roleThinking(cfg, "architect"))
 	architectShort := subagent.Config{
-		Name:             "architect_short",
-		Description:      "短篇规划师：为单卷、单冲突、高密度故事生成紧凑设定与扁平大纲",
-		Model:            architectModel,
-		SystemPrompt:     bundle.Prompts.ArchitectShort,
-		Tools:            architectTools,
-		MaxTurns:         15,
-		MaxRetries:       subagentMaxRetries,
-		ThinkingLevel:    architectThinking,
-		OnMessage:        onMsg,
-		CacheLastMessage: "ephemeral",
-		PromptCacheKey:   cacheBase + "-architect_short",
+		Name:                  "architect_short",
+		Description:           "短篇规划师：为单卷、单冲突、高密度故事生成紧凑设定与扁平大纲",
+		Model:                 architectModel,
+		SystemPrompt:          bundle.Prompts.ArchitectShort,
+		Tools:                 architectTools,
+		MaxTurns:              15,
+		MaxRetries:            subagentMaxRetries,
+		ThinkingLevel:         architectThinking,
+		OnMessage:             onMsg,
+		CacheLastMessage:      cacheControlEphemeral,
+		PromptCacheKey:        cacheBase + "-architect_short",
+		ContextManagerFactory: roleContextFactory(architectContextProfile),
 		StopAfterToolResult: func(toolName string, result json.RawMessage) bool {
 			return foundationReadyResult(toolName, result)
 		},
 		StopGuardFactory: architectStopGuardFactory,
 	}
 	architectLong := subagent.Config{
-		Name:                "architect_long",
-		Description:         "长篇规划师：为连载型、可持续升级的故事生成分层设定与卷弧大纲",
-		Model:               architectModel,
-		SystemPrompt:        bundle.Prompts.ArchitectLong,
-		Tools:               architectTools,
-		MaxTurns:            20,
-		MaxRetries:          subagentMaxRetries,
-		ThinkingLevel:       architectThinking,
-		OnMessage:           onMsg,
-		CacheLastMessage:    "ephemeral",
-		PromptCacheKey:      cacheBase + "-architect_long",
-		StopAfterToolResult: architectLongShouldStopAfterToolResult,
-		StopGuardFactory:    architectStopGuardFactory,
+		Name:                  "architect_long",
+		Description:           "长篇规划师：为连载型、可持续升级的故事生成分层设定与卷弧大纲",
+		Model:                 architectModel,
+		SystemPrompt:          bundle.Prompts.ArchitectLong,
+		Tools:                 architectLongTools,
+		MaxTurns:              20,
+		MaxRetries:            subagentMaxRetries,
+		ThinkingLevel:         architectThinking,
+		OnMessage:             onMsg,
+		CacheLastMessage:      cacheControlEphemeral,
+		PromptCacheKey:        cacheBase + "-architect_long",
+		ContextManagerFactory: roleContextFactory(architectContextProfile),
+		StopAfterToolResult:   architectLongShouldStopAfterToolResult,
+		StopGuardFactory:      architectStopGuardFactory,
 	}
 
 	// 唯一组装路径:协议模板 {{VOICE}} 原位回填文风段,再追加风格预设。
@@ -244,7 +268,7 @@ func BuildWorkers(
 		ThinkingLevel:    resolvedRoleThinking(writerModel, cfg, "writer"),
 		StopAfterTools:   []string{"commit_chapter"},
 		OnMessage:        onMsg,
-		CacheLastMessage: "ephemeral",
+		CacheLastMessage: cacheControlEphemeral,
 		PromptCacheKey:   cacheBase + "-writer",
 		StopGuardFactory: func(_, _ string) agentcore.StopGuard {
 			return guard.NewWriterStopGuard(store, onGuardBlock)
@@ -280,22 +304,23 @@ func BuildWorkers(
 	}
 
 	editor := subagent.Config{
-		Name:             "editor",
-		Description:      "审阅者：阅读原文，从结构和审美两个层面发现问题",
-		Model:            editorModel,
-		SystemPrompt:     bundle.Prompts.Editor,
-		Tools:            editorTools,
-		MaxTurns:         20,
-		MaxRetries:       subagentMaxRetries,
-		ThinkingLevel:    resolvedRoleThinking(editorModel, cfg, "editor"),
-		OnMessage:        onMsg,
-		CacheLastMessage: "ephemeral",
-		PromptCacheKey:   cacheBase + "-editor",
+		Name:                  "editor",
+		Description:           "审阅者：阅读原文，从结构和审美两个层面发现问题",
+		Model:                 editorModel,
+		SystemPrompt:          bundle.Prompts.Editor,
+		Tools:                 editorTools,
+		MaxTurns:              20,
+		MaxRetries:            subagentMaxRetries,
+		ThinkingLevel:         resolvedRoleThinking(editorModel, cfg, "editor"),
+		OnMessage:             onMsg,
+		CacheLastMessage:      cacheControlEphemeral,
+		PromptCacheKey:        cacheBase + "-editor",
+		ContextManagerFactory: roleContextFactory(editorContextProfile),
 		// 终态产物命中即停。终态退出仍会咨询 StopGuard（契约测试 TestContract_
 		// TerminalToolExitConsultsStopGuard），任务感知的 NewEditorStopGuard 负责
 		// 否决"被派生成摘要却只做了复核"的提前退出，所以 save_review 可以安全硬停。
 		StopAfterToolResult: func(toolName string, _ json.RawMessage) bool {
-			return toolName == "save_review" || toolName == "save_arc_summary" || toolName == "save_volume_summary"
+			return toolName == "save_review" || toolName == "save_review_check" || toolName == "save_arc_summary" || toolName == "save_volume_summary"
 		},
 		StopGuardFactory: func(_, task string) agentcore.StopGuard {
 			return guard.NewEditorStopGuard(store, task, onGuardBlock)
@@ -338,9 +363,12 @@ func architectLongShouldStopAfterToolResult(toolName string, result json.RawMess
 	if foundationReadyResult(toolName, result) {
 		return true
 	}
+	if toolName == "expand_next_arc" {
+		return true
+	}
 	r := decodeSaveFoundationResult(toolName, result)
 	switch r.Type {
-	case "expand_arc", "complete_book":
+	case "complete_book":
 		return true
 	default:
 		return false

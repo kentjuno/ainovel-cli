@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -151,9 +152,15 @@ func (m Model) handleCommandPaletteKey(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool
 		}
 		return m, nil, true
 	case tea.KeyTab:
+		if item, ok := m.selectedCommandItem(); ok && m.commandUnavailable(item.NeedsIdle) != "" {
+			return m, nil, true
+		}
 		m.acceptCommandCompletion()
 		return m, nil, true
 	case tea.KeyEnter:
+		if item, ok := m.selectedCommandItem(); ok && m.commandUnavailable(item.NeedsIdle) != "" {
+			return m, nil, true
+		}
 		item, ok := m.acceptCommandCompletion()
 		if !ok {
 			return m, nil, true
@@ -427,9 +434,9 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		m.applyEventProjection(ev)
 		m.refreshEventViewport()
 		cmd := listenEvents(m.runtime)
-		if !hadRunningEvent && m.hasRunningEvent() && !m.toolTicking {
-			m.toolTicking = true
-			cmd = tea.Batch(cmd, tickToolSpinner())
+		if !hadRunningEvent && m.hasRunningEvent() && !m.eventSpinnerActive {
+			m.eventSpinnerActive = true
+			cmd = tea.Batch(cmd, tickEventSpinner())
 		}
 		return m, cmd, true
 	case bootstrapMsg:
@@ -469,6 +476,12 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		return m, fetchSnapshot(m.runtime), true
 	case snapshotMsg:
 		next := host.UISnapshot(msg)
+		// 启动期 Host 尚未进入 running（规则归一化/启动裁定都在 StartPrepared 之前或之中），
+		// 直接套用快照会把工作台显示成"空闲"，让正在进行的启动看起来像卡死。
+		if m.starting {
+			next.IsRunning = true
+			next.RuntimeState = "starting"
+		}
 		detailChanged := !sameDetailSnapshot(m.snapshot, next)
 		runningChanged := m.snapshot.IsRunning != next.IsRunning
 		m.snapshot = next
@@ -505,7 +518,8 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		return m, tea.Batch(fetchSnapshot(m.runtime), listenDone(m.runtime)), true
 	case abortResultMsg:
-		if msg.stopped {
+		// Done 可能先于暂停命令回执到达；已经结束时不能重新进入暂停中。
+		if msg.stopped && m.snapshot.IsRunning {
 			m.abortPending = true
 			m.textarea.Placeholder = "Đang tạm dừng sáng tác..."
 		}
@@ -565,6 +579,26 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 				Time: time.Now(), Category: "SYSTEM", Summary: formatExportSuccess(msg.result), Level: "success",
 			})
 		}
+		m.refreshEventViewport()
+		return m, nil, true
+	case updateCheckMsg:
+		if msg.err != nil {
+			message := "Kiểm tra phiên bản lúc khởi động thất bại"
+			if msg.result != nil {
+				message = "Đã kiểm tra phiên bản nhưng cache gặp lỗi"
+			}
+			slog.Warn(message, "module", "version", "err", msg.err)
+		}
+		if msg.result == nil || !msg.result.UpdateAvailable {
+			return m, nil, true
+		}
+		notice := formatUpdateNotice(msg.result)
+		m.updateHint = notice
+		ev := host.Event{
+			Time: time.Now(), Category: "SYSTEM", Level: "info",
+			Summary: notice,
+		}
+		m.applyEvent(ev)
 		m.refreshEventViewport()
 		return m, nil, true
 	case revisionDoneMsg:
@@ -653,13 +687,13 @@ func (m Model) handleRuntimeMsg(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 			s.refresh(paddedModalContentWidth(boxW))
 		}
 		return m, tickSpinner(), true
-	case toolSpinnerTickMsg:
-		m.toolSpinnerIdx = (m.toolSpinnerIdx + 1) % len(toolSpinnerFrames)
+	case eventSpinnerTickMsg:
+		m.eventSpinnerIdx = (m.eventSpinnerIdx + 1) % len(eventSpinnerFrames)
 		if m.hasRunningEvent() {
 			m.refreshEventViewport()
-			return m, tickToolSpinner(), true
+			return m, tickEventSpinner(), true
 		}
-		m.toolTicking = false
+		m.eventSpinnerActive = false
 		return m, nil, true
 	case streamDeltaMsg:
 		if len(m.streamRounds) == 0 {
@@ -775,7 +809,7 @@ func (m *Model) enterStarting(rawPrompt string) tea.Cmd {
 	m.err = nil
 	m.starting = true
 	m.snapshot.IsRunning = true
-	m.snapshot.RuntimeState = "running"
+	m.snapshot.RuntimeState = "starting"
 	enableMouse := m.enterRunning()
 	m.resetOutputPanels()
 	m.resizeTextarea()
@@ -842,6 +876,12 @@ func (m *Model) applyEvent(ev host.Event) {
 func (m *Model) applyEventProjection(ev host.Event) {
 	if ev.ID != "" {
 		if idx, ok := m.eventIndex[ev.ID]; ok && idx >= 0 && idx < len(m.events) {
+			// 模型响应只在等待时占一行：成功返回后由随后的工具行接续，不留痕迹；失败保留。
+			if ev.Category == "MODEL" && !ev.FinishedAt.IsZero() && !ev.Failed {
+				m.events = slices.Delete(m.events, idx, idx+1)
+				m.rebuildEventIndex()
+				return
+			}
 			existing := &m.events[idx]
 			if !ev.FinishedAt.IsZero() {
 				existing.FinishedAt = ev.FinishedAt
