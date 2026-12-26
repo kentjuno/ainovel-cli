@@ -42,6 +42,7 @@ func (t *SaveFoundationTool) Schema() map[string]any {
 			"description": "内容。premise 传 Markdown 字符串；其他类型直接传 JSON 数组或对象即可，也兼容传 JSON 字符串。",
 		}).Required(),
 		schema.Property("scale", schema.Enum("规划级别", "short", "mid", "long")),
+		schema.Property("replace", schema.Bool("characters / world_rules 条目不到原有一半时默认并入已有内容；确实要删掉其余条目时传 true")),
 		schema.Property("reason", schema.String("卷末判定理由（append_volume / complete_book 时必填）：对照完结判定清单，一句话说明为何续卷、宣告收官或完结")),
 	)
 }
@@ -52,6 +53,7 @@ func (t *SaveFoundationTool) Execute(_ context.Context, args json.RawMessage) (j
 		Content json.RawMessage `json:"content"`
 		Scale   string          `json:"scale"`
 		Reason  string          `json:"reason"`
+		Replace bool            `json:"replace"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("invalid args: %w: %w", errs.ErrToolArgs, err)
@@ -178,6 +180,19 @@ func (t *SaveFoundationTool) Execute(_ context.Context, args json.RawMessage) (j
 		if err := decode("layered_outline", &volumes); err != nil {
 			return nil, err
 		}
+		if !a.Replace {
+			existing, err := t.store.Outline.LoadLayeredOutline()
+			if err != nil {
+				return nil, fmt.Errorf("load layered outline: %w: %w", errs.ErrStoreRead, err)
+			}
+			if merged, partial := mergePartialVolumes(existing, volumes); partial {
+				result["merged"] = fmt.Sprintf("只收到第 %d-%d 卷，其余卷保留原有内容", volumes[0].Index, volumes[len(volumes)-1].Index)
+				volumes = merged
+			}
+		}
+		if err := requireOpeningChapters(volumes); err != nil {
+			return nil, err
+		}
 		for vi := range volumes {
 			for ai := range volumes[vi].Arcs {
 				arc := &volumes[vi].Arcs[ai]
@@ -217,6 +232,16 @@ func (t *SaveFoundationTool) Execute(_ context.Context, args json.RawMessage) (j
 		if err := decode("characters", &chars); err != nil {
 			return nil, err
 		}
+		if !a.Replace {
+			existing, err := t.store.Characters.Load()
+			if err != nil {
+				return nil, fmt.Errorf("load characters: %w: %w", errs.ErrStoreRead, err)
+			}
+			if isPartialSubmission(len(chars), len(existing)) {
+				result["merged"] = fmt.Sprintf("收到 %d 个角色，已并入原有的 %d 个；同名角色被替换，其余保留", len(chars), len(existing))
+				chars = mergeByKey(existing, chars, characterKey)
+			}
+		}
 		if err := t.store.Characters.Save(chars); err != nil {
 			return nil, fmt.Errorf("save characters: %w: %w", errs.ErrStoreWrite, err)
 		}
@@ -226,6 +251,16 @@ func (t *SaveFoundationTool) Execute(_ context.Context, args json.RawMessage) (j
 		var rules []domain.WorldRule
 		if err := decode("world_rules", &rules); err != nil {
 			return nil, err
+		}
+		if !a.Replace {
+			existing, err := t.store.World.LoadWorldRules()
+			if err != nil {
+				return nil, fmt.Errorf("load world rules: %w: %w", errs.ErrStoreRead, err)
+			}
+			if isPartialSubmission(len(rules), len(existing)) {
+				result["merged"] = fmt.Sprintf("收到 %d 条规则，已并入原有的 %d 条；rule 文字相同的被替换，其余保留", len(rules), len(existing))
+				rules = mergeByKey(existing, rules, worldRuleKey)
+			}
 		}
 		if err := t.store.World.SaveWorldRules(rules); err != nil {
 			return nil, fmt.Errorf("save world_rules: %w: %w", errs.ErrStoreWrite, err)

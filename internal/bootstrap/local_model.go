@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/voocel/agentcore"
 	"github.com/voocel/agentcore/llm"
@@ -14,9 +15,26 @@ import (
 // về được lệnh gọi công cụ. Hết lượt thì trả lỗi cho vòng thử lại của agentcore.
 const maxLocalToolCallNudges = 2
 
+// Lượt hỏng nhanh (model vừa định gọi công cụ đầu tiên thì mất lệnh gọi) chỉ tốn một
+// hai giây, nên được gửi lại thêm vài lần trước khi báo lỗi lên trên.
+const (
+	maxQuickToolCallNudges = 5
+	quickToolCallBudget    = 20 * time.Second
+)
+
+// runawayChannelMarks là số lần ký hiệu mở kênh suy nghĩ của Gemma lọt vào phần suy
+// nghĩ mà từ đó coi là model đang tự diễn. Lượt bình thường có nhiều nhất một; lần
+// chạy thật có lượt lặp 264 lần, tự bịa kết quả công cụ cho 18 chương tới khi hết
+// giới hạn đầu ra.
+const (
+	runawayChannelMark  = "<|channel>"
+	runawayChannelMarks = 3
+)
+
 const (
 	malformedToolCallNudge = "Lệnh gọi công cụ vừa rồi bị máy chủ từ chối vì tham số không phải JSON hợp lệ. Hãy gọi lại: mọi khóa và chuỗi đặt trong dấu nháy kép, dấu nháy kép và xuống dòng bên trong chuỗi phải được escape."
-	missingToolCallNudge   = "Lượt vừa rồi chỉ có phần suy nghĩ, chưa có lệnh gọi công cụ nào được gửi đi. Hãy gọi ngay công cụ cần dùng."
+	missingToolCallNudge   = "Hệ thống chưa nhận được lệnh gọi công cụ của lượt này. Các lệnh gọi đã có kết quả ở trên vẫn còn nguyên hiệu lực, không làm lại từ đầu. Hãy nghĩ thật ngắn rồi gửi ngay lệnh gọi công cụ kế tiếp, đúng định dạng gọi công cụ, không viết tên công cụ thành văn."
+	runawayThinkingNudge   = "Lượt vừa rồi bị dừng vì bạn tự tưởng tượng ra kết quả công cụ trong phần suy nghĩ. Chưa có công cụ nào chạy và chưa có gì được lưu ngoài những lệnh gọi đã có kết quả ở trên. Hãy gửi ngay một lệnh gọi công cụ kế tiếp rồi chờ kết quả thật."
 
 	truncatedReplyNote    = "(Lượt này bị cắt vì chạm giới hạn độ dài đầu ra.)"
 	truncatedToolCallNote = "(Lệnh gọi công cụ cuối cùng bị cắt vì chạm giới hạn độ dài đầu ra nên chưa được thực thi, nội dung của nó chưa được lưu. Cần gọi lại với nội dung ngắn hơn, không lặp lại.)"
@@ -28,6 +46,7 @@ const (
 //     request đã thay đổi, vì gửi y nguyên thường hỏng y như cũ;
 //   - lệnh gọi bị cắt do hết giới hạn đầu ra: server tự đóng ngoặc JSON nên trông như
 //     hợp lệ, phải bỏ đi để phần văn dở dang không bị lưu thành chương;
+//   - tham số gần đúng schema: nắn lại chỗ đã rõ ý (repairToolArgs);
 //   - lượt trả lời bị cắt không còn nội dung: Ollama từ chối lịch sử có content null.
 type localModel struct {
 	*llm.LiteLLMAdapter
@@ -37,7 +56,8 @@ func (m *localModel) Generate(ctx context.Context, messages []agentcore.Message,
 	messages = fillEmptyAssistantTurns(messages)
 	resp, err := m.LiteLLMAdapter.Generate(ctx, messages, tools, opts...)
 	firstResp, firstErr := resp, err
-	for attempt := 1; attempt <= maxLocalToolCallNudges; attempt++ {
+	started := time.Now()
+	for attempt := 1; canNudgeToolCall(attempt, started); attempt++ {
 		var reply *agentcore.Message
 		if resp != nil {
 			reply = &resp.Message
@@ -46,7 +66,7 @@ func (m *localModel) Generate(ctx context.Context, messages []agentcore.Message,
 		if nudge == "" || ctx.Err() != nil {
 			break
 		}
-		logToolCallNudge(m.Info().Name, attempt, err)
+		logToolCallNudge(m.Info().Name, attempt, reply, err)
 		resp, err = m.LiteLLMAdapter.Generate(ctx, withNudge(messages, nudge), tools, withRaisedThinking(opts, attempt)...)
 		if err != nil && !isMalformedToolCallError(err) {
 			return firstResp, firstErr
@@ -54,23 +74,27 @@ func (m *localModel) Generate(ctx context.Context, messages []agentcore.Message,
 	}
 	if resp != nil {
 		resp.Message, _ = dropTruncatedToolCall(resp.Message)
+		resp.Message = repairMessageToolArgs(tools, resp.Message)
 	}
 	return resp, err
 }
 
 func (m *localModel) GenerateStream(ctx context.Context, messages []agentcore.Message, tools []agentcore.ToolSpec, opts ...agentcore.CallOption) (<-chan agentcore.StreamEvent, error) {
 	messages = fillEmptyAssistantTurns(messages)
-	source, err := m.LiteLLMAdapter.GenerateStream(ctx, messages, tools, opts...)
+	started := time.Now()
+	streamCtx, cancel := context.WithCancel(ctx)
+	source, err := m.LiteLLMAdapter.GenerateStream(streamCtx, messages, tools, opts...)
 	if err != nil && toolCallNudge(tools, nil, err) == "" {
+		cancel()
 		return nil, err
 	}
 
 	out := make(chan agentcore.StreamEvent, 100)
 	go func() {
 		defer close(out)
-		last := forwardLocalStream(source, err, out)
+		last := forwardLocalStream(source, err, tools, cancel, out)
 		first := last
-		for attempt := 1; attempt <= maxLocalToolCallNudges; attempt++ {
+		for attempt := 1; canNudgeToolCall(attempt, started); attempt++ {
 			var reply *agentcore.Message
 			if last.Type == agentcore.StreamEventDone {
 				reply = &last.Message
@@ -79,9 +103,10 @@ func (m *localModel) GenerateStream(ctx context.Context, messages []agentcore.Me
 			if nudge == "" || ctx.Err() != nil {
 				break
 			}
-			logToolCallNudge(m.Info().Name, attempt, last.Err)
-			source, err := m.LiteLLMAdapter.GenerateStream(ctx, withNudge(messages, nudge), tools, withRaisedThinking(opts, attempt)...)
-			last = forwardLocalStream(source, err, out)
+			logToolCallNudge(m.Info().Name, attempt, reply, last.Err)
+			streamCtx, cancel := context.WithCancel(ctx)
+			source, err := m.LiteLLMAdapter.GenerateStream(streamCtx, withNudge(messages, nudge), tools, withRaisedThinking(opts, attempt)...)
+			last = forwardLocalStream(source, err, tools, cancel, out)
 			if last.Err != nil && !isMalformedToolCallError(last.Err) {
 				// Bản request đã sửa hỏng vì lý do khác (ví dụ model không nhận mức
 				// suy luận mới): kết quả gốc mới là sự thật cần báo lên trên.
@@ -99,11 +124,14 @@ func (m *localModel) GenerateStream(ctx context.Context, messages []agentcore.Me
 // forwardLocalStream chuyển tiếp mọi sự kiện trừ sự kiện kết thúc, trả sự kiện đó về
 // cho bên gọi quyết định. Sự kiện hoàn tất lệnh gọi công cụ được giữ lại tới khi biết
 // lượt trả lời có bị cắt hay không. Stream đóng mà không có kết thúc thì trả về rỗng.
-func forwardLocalStream(source <-chan agentcore.StreamEvent, err error, out chan<- agentcore.StreamEvent) agentcore.StreamEvent {
+// Model tự diễn trong phần suy nghĩ thì hủy request ngay, không chờ hết giới hạn đầu ra.
+func forwardLocalStream(source <-chan agentcore.StreamEvent, err error, tools []agentcore.ToolSpec, cancel context.CancelFunc, out chan<- agentcore.StreamEvent) agentcore.StreamEvent {
+	defer cancel()
 	if err != nil {
 		return agentcore.StreamEvent{Type: agentcore.StreamEventError, Err: err}
 	}
 	var completed []agentcore.StreamEvent
+	var thinking strings.Builder
 	for ev := range source {
 		switch ev.Type {
 		case agentcore.StreamEventToolCallEnd:
@@ -116,10 +144,25 @@ func forwardLocalStream(source <-chan agentcore.StreamEvent, err error, out chan
 			if dropped && len(completed) > 0 {
 				completed = completed[:len(completed)-1]
 			}
+			ev.Message = repairMessageToolArgs(tools, ev.Message)
 			for _, call := range completed {
+				repaired := repairToolArgs(tools, *call.CompletedToolCall)
+				call.CompletedToolCall = &repaired
 				out <- call
 			}
 			return ev
+		case agentcore.StreamEventThinkingDelta:
+			out <- ev
+			thinking.WriteString(ev.Delta)
+			if strings.Contains(ev.Delta, ">") && isRunawayThinking(thinking.String()) {
+				cancel()
+				for range source {
+				}
+				return agentcore.StreamEvent{Type: agentcore.StreamEventDone, StopReason: agentcore.StopReasonStop, Message: agentcore.Message{
+					Role: agentcore.RoleAssistant, StopReason: agentcore.StopReasonStop,
+					Content: []agentcore.ContentBlock{agentcore.ThinkingBlock(thinking.String())},
+				}}
+			}
 		default:
 			out <- ev
 		}
@@ -135,11 +178,14 @@ func toolCallNudge(tools []agentcore.ToolSpec, reply *agentcore.Message, err err
 	}
 	if err != nil {
 		if isMalformedToolCallError(err) {
-			return malformedToolCallNudge
+			return malformedToolCallNudge + "\nMáy chủ báo: " + clipRunes(err.Error(), 300)
 		}
 		return ""
 	}
 	if reply != nil && reply.StopReason == agentcore.StopReasonStop && !hasVisibleContent(*reply) {
+		if isRunawayThinking(thinkingText(*reply)) {
+			return runawayThinkingNudge
+		}
 		return missingToolCallNudge
 	}
 	return ""
@@ -155,6 +201,42 @@ func isMalformedToolCallError(err error) bool {
 	return strings.Contains(text, "invalid arguments in call to tool") ||
 		strings.Contains(text, "tool call parsing failed") ||
 		strings.Contains(text, "error parsing tool call")
+}
+
+func isRunawayThinking(text string) bool {
+	return strings.Count(text, runawayChannelMark) >= runawayChannelMarks
+}
+
+func thinkingText(message agentcore.Message) string {
+	var sb strings.Builder
+	for _, block := range message.Content {
+		sb.WriteString(block.Thinking)
+	}
+	return sb.String()
+}
+
+func clipRunes(text string, limit int) string {
+	if runes := []rune(text); len(runes) > limit {
+		return string(runes[:limit]) + "…"
+	}
+	return text
+}
+
+// repairMessageToolArgs áp dụng repairToolArgs cho mọi lệnh gọi trong tin nhắn.
+func repairMessageToolArgs(tools []agentcore.ToolSpec, message agentcore.Message) agentcore.Message {
+	message.Content = slices.Clone(message.Content)
+	for i, block := range message.Content {
+		if block.Type == agentcore.ContentToolCall && block.ToolCall != nil {
+			repaired := repairToolArgs(tools, *block.ToolCall)
+			message.Content[i].ToolCall = &repaired
+		}
+	}
+	return message
+}
+
+func canNudgeToolCall(attempt int, started time.Time) bool {
+	return attempt <= maxLocalToolCallNudges ||
+		attempt <= maxQuickToolCallNudges && time.Since(started) < quickToolCallBudget
 }
 
 func withNudge(messages []agentcore.Message, nudge string) []agentcore.Message {
@@ -221,11 +303,23 @@ func fillEmptyAssistantTurns(messages []agentcore.Message) []agentcore.Message {
 	return filled
 }
 
-func logToolCallNudge(model string, attempt int, err error) {
-	reason := "chỉ có suy nghĩ, không có lệnh gọi công cụ"
-	if err != nil {
-		reason = err.Error()
+func logToolCallNudge(model string, attempt int, reply *agentcore.Message, err error) {
+	attrs := []any{"module", "model", "model", model, "attempt", attempt}
+	switch {
+	case err != nil:
+		attrs = append(attrs, "reason", err.Error())
+	case reply != nil:
+		reason := "chỉ có suy nghĩ, không có lệnh gọi công cụ"
+		if isRunawayThinking(thinkingText(*reply)) {
+			reason = "tự bịa kết quả công cụ trong phần suy nghĩ, đã dừng sớm"
+		}
+		attrs = append(attrs, "reason", reason, "thinking_chars", len([]rune(thinkingText(*reply))))
+		// Số token lớn hơn hẳn phần suy nghĩ nghĩa là server làm mất lệnh gọi đã viết.
+		if reply.Usage != nil {
+			attrs = append(attrs, "output_tokens", reply.Usage.Output)
+		} else {
+			attrs = append(attrs, "output_tokens", "server không báo")
+		}
 	}
-	slog.Warn("model local không gọi được công cụ, gửi lại có điều chỉnh", "module", "model",
-		"model", model, "attempt", attempt, "reason", reason)
+	slog.Warn("model local không gọi được công cụ, gửi lại có điều chỉnh", attrs...)
 }

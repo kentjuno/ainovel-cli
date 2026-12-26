@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -121,7 +122,7 @@ func TestLocalModelGivesUpOnRepeatedMalformedToolCall(t *testing.T) {
 	if !isMalformedToolCallError(last.Err) {
 		t.Fatalf("last=%+v", last)
 	}
-	if n := len(bodies()); n != 1+maxLocalToolCallNudges {
+	if n := len(bodies()); n != 1+maxQuickToolCallNudges {
 		t.Fatalf("requests=%d", n)
 	}
 }
@@ -228,6 +229,101 @@ func TestLocalModelRecoversFromTruncatedDraftInAgentLoop(t *testing.T) {
 			if message["content"] == nil && message["tool_calls"] == nil {
 				t.Fatalf("request %d có message rỗng: %v", i, message)
 			}
+		}
+	}
+}
+
+// Ollama đã gửi phần suy nghĩ rồi mới báo không đọc được lệnh gọi: lỗi nằm giữa stream
+// với HTTP 200, phải được nhận ra chứ không coi là model chỉ suy nghĩ rồi dừng.
+func TestLocalModelReadsErrorSentInsideStream(t *testing.T) {
+	for _, tail := range []string{"", "data: [DONE]\n\n"} {
+		broken := localReply{http.StatusOK, "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Gọi novel_context.\"}}]}\n\n" +
+			"data: " + malformedToolCallBody + "\n\n" + tail}
+		model, bodies := newScriptedLocalModel(t, broken, sse("tool_calls", toolDelta(0, "call_1", `{"chapter":8}`)))
+		last, completed := runLocalStream(t, model, []agentcore.Message{agentcore.UserMsg("viết chương 8")})
+		if completed != 1 || last.Type != agentcore.StreamEventDone {
+			t.Fatalf("last=%+v completed=%d", last, completed)
+		}
+		sent := requestMessages(bodies()[1])
+		nudge, _ := sent[len(sent)-1].(map[string]any)["content"].(string)
+		if !strings.Contains(nudge, "invalid character 'c'") {
+			t.Fatalf("lời nhắc phải kèm lý do thật của máy chủ, nhận %q", nudge)
+		}
+	}
+}
+
+func TestLocalModelStopsRunawayThinking(t *testing.T) {
+	var deltas []string
+	for range 50 {
+		deltas = append(deltas, `{"reasoning":"I have the context.<|channel>"}`, `{"reasoning":"thought\\n"}`)
+	}
+	model, bodies := newScriptedLocalModel(t, sse("length", deltas...), sse("tool_calls", toolDelta(0, "call_1", `{"chapter":3}`)))
+	stream, err := model.GenerateStream(context.Background(), []agentcore.Message{agentcore.UserMsg("viết chương 3")}, localTestTools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thinking, completed := 0, 0
+	for ev := range stream {
+		if ev.Type == agentcore.StreamEventThinkingDelta {
+			thinking++
+		}
+		if ev.CompletedToolCall != nil {
+			completed++
+		}
+	}
+	if completed != 1 || thinking >= 10 || len(bodies()) != 2 {
+		t.Fatalf("completed=%d thinking=%d requests=%d", completed, thinking, len(bodies()))
+	}
+	if raw, _ := json.Marshal(bodies()[1]); !strings.Contains(string(raw), "tưởng tượng") {
+		t.Fatalf("thiếu lời nhắc: %s", raw)
+	}
+}
+
+func TestOllamaProviderSendsExtraBody(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sse("stop", `{"content":"ok"}`).body)
+	}))
+	t.Cleanup(srv.Close)
+	model, err := createModelFromConfig("ollama", "gemma4", ProviderConfig{BaseURL: srv.URL, ExtraBody: map[string]any{"min_p": 0.05}}, 1024, map[string]agentcore.ChatModel{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runLocalStream(t, model, []agentcore.Message{agentcore.UserMsg("x")})
+	if body["min_p"] != 0.05 {
+		t.Fatalf("body=%v", body)
+	}
+}
+
+func TestRepairToolArgsFollowsSchema(t *testing.T) {
+	nullable := func(typ string, extra map[string]any) map[string]any {
+		out := map[string]any{"type": []string{typ, "null"}}
+		maps.Copy(out, extra)
+		return out
+	}
+	text := map[string]any{"type": "string"}
+	tools := []agentcore.ToolSpec{{Name: "commit_chapter", Parameters: map[string]any{
+		"type": "object", "required": []string{"chapter", "action", "hook_type", "feedback"},
+		"properties": map[string]any{
+			"chapter":   map[string]any{"type": "integer"},
+			"action":    map[string]any{"type": "string", "enum": []string{"plant", "resolve"}},
+			"hook_type": nullable("string", map[string]any{"enum": []any{"mystery", "choice", nil}}),
+			"feedback": nullable("object", map[string]any{
+				"required": []string{"deviation"}, "properties": map[string]any{"deviation": text}}),
+		},
+	}}}
+	for name, tt := range map[string]struct{ in, want string }{
+		"sai hoa thường":         {`{"chapter":3,"action":"Plant","hook_type":"Mystery","feedback":{}}`, `{"action":"plant","chapter":3,"feedback":null,"hook_type":"mystery"}`},
+		"văn tự do và ô trống":   {`{"chapter":3,"action":"plant","hook_type":"Ai đứng sau <cửa>?","feedback":{"deviation":""}}`, `{"action":"plant","chapter":3,"feedback":null,"hook_type":null}`},
+		"bỏ sót trường":          {`{"chapter":3,"action":"plant"}`, `{"action":"plant","chapter":3,"feedback":null,"hook_type":null}`},
+		"đúng rồi thì để nguyên": {`{"chapter": 3, "action":"plant","hook_type":null,"feedback":{"deviation":"lệch"}}`, `{"chapter": 3, "action":"plant","hook_type":null,"feedback":{"deviation":"lệch"}}`},
+		"sai mà không rõ ý":      {`{"chapter":3,"action":"grow","hook_type":null,"feedback":null}`, `{"chapter":3,"action":"grow","hook_type":null,"feedback":null}`},
+	} {
+		got := repairToolArgs(tools, agentcore.ToolCall{Name: "commit_chapter", Args: json.RawMessage(tt.in)})
+		if string(got.Args) != tt.want {
+			t.Errorf("%s: got %s want %s", name, got.Args, tt.want)
 		}
 	}
 }

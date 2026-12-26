@@ -134,3 +134,83 @@ func TestChapterContextCarriesOriginalRequirement(t *testing.T) {
 		t.Fatalf("clip sai, dài %d", len([]rune(clipped)))
 	}
 }
+
+func TestDraftChapterDropsLeakedModeArgument(t *testing.T) {
+	const prose = "Tuyết vẫn rơi.\n\n\"Đi thôi,\" hắn nói."
+	for _, tail := range []string{`","mode":"write"`, "\n\n\",mode=\"write\"", `", "mode": "write"}`} {
+		s := newChapterInputStore(t)
+		if _, err := execTool(t, NewDraftChapterTool(s), map[string]any{"chapter": 1, "content": prose + tail}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.Drafts.LoadDraft(1); got != prose {
+			t.Errorf("tail %q: draft=%q", tail, got)
+		}
+	}
+	if text, mode := cutDraftModeResidue("Hắn hỏi: mode, write là gì?"); mode != "" || text != "Hắn hỏi: mode, write là gì?" {
+		t.Errorf("text=%q mode=%q", text, mode)
+	}
+}
+
+func TestUnescapeProseHandlesMixedQuotes(t *testing.T) {
+	got := unescapeProse(`"Cổ xưa," nàng nói khẽ. \"Không ai giữ được.\"`)
+	if want := `"Cổ xưa," nàng nói khẽ. "Không ai giữ được."`; got != want {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Tái hiện lần chạy gemma4: sửa một nhân vật thì mất mười một người còn lại, gửi lại
+// tập 2 thì mất chương chi tiết của tập 1.
+func TestSaveFoundationMergesPartialSubmission(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	tool := NewSaveFoundationTool(s)
+	save := func(args map[string]any) string {
+		t.Helper()
+		args["scale"] = "long"
+		out, err := execTool(t, tool, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(out)
+		return string(raw)
+	}
+	character := func(name, role string) map[string]any {
+		return map[string]any{"name": name, "role": role, "description": "d", "arc": "a", "traits": []string{"t"}}
+	}
+	save(map[string]any{"type": "characters", "content": []any{character("A", "cũ"), character("B", "b"), character("C", "c"), character("D", "d"), character("E", "e")}})
+	save(map[string]any{"type": "characters", "content": []any{character("a", "mới"), character("F", "f")}})
+	got, err := s.Characters.Load()
+	if err != nil || len(got) != 6 || got[0].Role != "mới" {
+		t.Fatalf("characters=%+v err=%v", got, err)
+	}
+	save(map[string]any{"type": "characters", "replace": true, "content": []any{character("A", "a")}})
+	if got, _ := s.Characters.Load(); len(got) != 1 {
+		t.Fatalf("replace=true phải thay toàn bộ, còn %d", len(got))
+	}
+
+	rule := func(text, boundary string) map[string]any {
+		return map[string]any{"category": "c", "rule": text, "boundary": boundary}
+	}
+	save(map[string]any{"type": "world_rules", "content": []any{rule("r1", ""), rule("r2", ""), rule("r3", "")}})
+	save(map[string]any{"type": "world_rules", "content": []any{rule("r2", "giới hạn")}})
+	if rules, _ := s.World.LoadWorldRules(); len(rules) != 3 || rules[1].Boundary != "giới hạn" {
+		t.Fatalf("rules=%+v", rules)
+	}
+
+	skeleton := func(index int, title string) map[string]any {
+		return map[string]any{"index": index, "title": title, "theme": "t", "arcs": []any{map[string]any{"index": 1, "title": "a", "goal": "g", "estimated_chapters": 8}}}
+	}
+	opening := map[string]any{"index": 1, "title": "Tập 1", "theme": "t", "arcs": []any{map[string]any{"index": 1, "title": "a", "goal": "g",
+		"chapters": []any{map[string]any{"title": "Mở", "core_event": "e", "hook": "h", "scenes": []string{"s"}}}}}}
+	if _, err := execTool(t, tool, map[string]any{"type": "layered_outline", "scale": "long", "content": []any{skeleton(1, "Tập 1")}}); err == nil || !strings.Contains(err.Error(), "chapters") {
+		t.Fatalf("dàn ý không có chương chi tiết phải bị từ chối kèm cách sửa, err=%v", err)
+	}
+	save(map[string]any{"type": "layered_outline", "content": []any{opening, skeleton(2, "Tập 2"), skeleton(3, "Tập 3")}})
+	save(map[string]any{"type": "layered_outline", "content": []any{skeleton(2, "Tập 2 sửa")}})
+	volumes, _ := s.Outline.LoadLayeredOutline()
+	if len(volumes) != 3 || volumes[1].Title != "Tập 2 sửa" || len(volumes[0].Arcs[0].Chapters) != 1 {
+		t.Fatalf("volumes=%+v", volumes)
+	}
+}

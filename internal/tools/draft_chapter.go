@@ -54,7 +54,11 @@ func (t *DraftChapterTool) Execute(_ context.Context, args json.RawMessage) (jso
 	if a.Chapter <= 0 {
 		return nil, fmt.Errorf("chapter must be > 0: %w", errs.ErrToolArgs)
 	}
-	a.Content = unescapeProse(a.Content)
+	content, leakedMode := cutDraftModeResidue(a.Content)
+	if a.Mode == "" {
+		a.Mode = leakedMode
+	}
+	a.Content = unescapeProse(content)
 	if a.Content == "" {
 		return nil, fmt.Errorf("content must not be empty: %w", errs.ErrToolArgs)
 	}

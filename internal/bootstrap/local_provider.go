@@ -98,6 +98,7 @@ func newLocalModel(model string, pc ProviderConfig, streamIdle time.Duration, op
 	provider, err := compat.New(compat.Config{
 		APIKey:                      pc.APIKey,
 		BaseURL:                     pc.BaseURL,
+		Transport:                   localStreamErrorTransport{},
 		Headers:                     stringHeaders(pc.Extra),
 		AllowUnknownProviderOptions: true,
 	}, compat.Spec{

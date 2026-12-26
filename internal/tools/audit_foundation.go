@@ -65,6 +65,9 @@ func (t *AuditFoundationTool) Execute(_ context.Context, args json.RawMessage) (
 		return nil, fmt.Errorf("load foundation state: %w: %w", errs.ErrStoreRead, err)
 	}
 	for _, item := range missing {
+		if item == "outline" {
+			return nil, fmt.Errorf("已落盘的大纲没有任何详细章节，不能审查。请先用 save_foundation 保存大纲（长篇 type=layered_outline，第 1 卷第 1 弧必须带 chapters；短篇 type=outline），再重新调用 novel_context 取得 fingerprint: %w", errs.ErrToolPrecondition)
+		}
 		if item != "foundation_audit" {
 			return nil, fmt.Errorf("基础设定尚缺 %s，不能审查: %w", item, errs.ErrToolPrecondition)
 		}

@@ -396,9 +396,12 @@ func createModelFromConfig(providerKey, model string, pc ProviderConfig, maxOutp
 	repairToolIDs := litellm.WithMessageRepair(litellm.RepairNormalizeToolUseIDs)
 
 	var m *llm.LiteLLMAdapter
-	if strings.EqualFold(providerType, ProviderTypeLocal) {
+	switch {
+	case strings.EqualFold(providerType, ProviderTypeLocal):
 		m, err = newLocalModel(model, pc, streamIdle, repairToolIDs)
-	} else {
+	case strings.EqualFold(providerType, "ollama"):
+		m, err = newOllamaModel(model, pc, streamIdle, repairToolIDs)
+	default:
 		m, err = llm.NewModel(providerType, model,
 			llm.WithAPIKey(pc.APIKey),
 			llm.WithBaseURL(pc.BaseURL),
