@@ -1218,7 +1218,10 @@ func TestEngine_ExitRaceRestoresPendingDispatch(t *testing.T) {
 	}
 
 	// worker 挂起直到 ctx 取消:制造"入队后引擎被 abort"的窗口。
+	started := make(chan struct{})
+	var once sync.Once
 	blocked := &scriptedChatModel{fn: func([]agentcore.Message) agentcore.Message {
+		once.Do(func() { close(started) })
 		time.Sleep(50 * time.Millisecond)
 		return testTextMsg("...")
 	}}
@@ -1231,6 +1234,13 @@ func TestEngine_ExitRaceRestoresPendingDispatch(t *testing.T) {
 
 	if !e.start(nil) {
 		t.Fatal("engine start")
+	}
+	// 必须等 worker 真的跑起来:入队若抢在引擎首个边界之前,动作会被正常消费,
+	// 测到的就不是退出竞态。
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker 未启动")
 	}
 	// worker 运行中:入队 pause+dispatch,随即 abort(动作永远等不到下个边界)。
 	e.enqueue(controlOp{
