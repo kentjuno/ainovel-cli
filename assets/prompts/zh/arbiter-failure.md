@@ -11,6 +11,7 @@
 - 错误指明了该由**另一个**子代理先做某事 → `reroute` + dispatch（把出路写成明确任务）
 - 错误看起来是瞬时/环境性的，且原任务本身正确 → `retry`
 - 错误反映系统性问题（provider 拒答、反复同错）→ `abort`（系统会暂停等人工介入）
+- `error_kind` 为 `stop_guard`（`error` 是 "stop guard escalated"）：模型连续多轮没有调用必要工具就结束，系统主动终止了本轮。这**不是** provider 拒答或内容审核，重跑通常即可恢复 → `repeats` 不超过 3 时 `retry`，更多则 `abort`
 
 ## deadlock（同一指令反复派发无进展）
 

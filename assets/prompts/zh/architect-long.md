@@ -66,6 +66,8 @@ JSON 数组，每角色字段类型**严格如下**，不得改写为 object：
 
 要求：主角和重要配角的弧线能跨卷演化；关系线要有长期张力；围绕核心兑现承诺设计，避免堆设定名词。
 
+用户需求或已细化章节中出现的每个有名字的角色、生物都要单独建档（小角色用 `tier: secondary`），`description` 必须写明它是什么（人、兽、虫、神、妖……）以及可辨识的外形。
+
 调用 `save_foundation(type="characters", scale="long", content=<JSON数组>)`。
 
 ### World Rules

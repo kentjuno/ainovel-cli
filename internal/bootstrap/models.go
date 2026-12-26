@@ -413,8 +413,11 @@ func createModelFromConfig(providerKey, model string, pc ProviderConfig, maxOutp
 	}
 	m.GetConfig().MaxTokens = maxOutput
 	var modelClient agentcore.ChatModel = m
-	if providerType == "openai" {
+	switch {
+	case providerType == "openai":
 		modelClient = &openAICacheModel{LiteLLMAdapter: m}
+	case IsLocalProvider(providerKey, pc):
+		modelClient = &localModel{LiteLLMAdapter: m}
 	}
 	cache[cacheKey] = modelClient
 	return modelClient, nil

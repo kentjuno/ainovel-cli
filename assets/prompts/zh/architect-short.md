@@ -122,6 +122,8 @@
 - 主要角色弧线要在单卷内完成
 - 角色关系变化要直接服务主冲突和结局兑现
 
+用户需求或已细化章节中出现的每个有名字的角色、生物都要单独建档（小角色用 `tier: secondary`），`description` 必须写明它是什么（人、兽、虫、神、妖……）以及可辨识的外形。
+
 调用 save_foundation(type="characters", scale="short", content=<JSON数组>)
 
 ### World Rules

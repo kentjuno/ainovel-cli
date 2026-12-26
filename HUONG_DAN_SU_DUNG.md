@@ -136,7 +136,7 @@ Chạy app bằng Docker thì thay `localhost` bằng `host.docker.internal`.
 
 - **`context_window`** phải khớp với context mà server thực sự cấp, không phải mức tối đa ghi trên trang model. Setup Wizard tự đọc số này từ server nếu được. Nếu không khai báo, app dùng 32768. Nên cấp ít nhất 32768, tốt nhất là 65536 trở lên.
 - **`max_output_tokens`** (trong từng model) là số token tối đa cho mỗi lần trả lời. Để trống thì model local dùng 1/4 `context_window`, model cloud dùng 65536. Tăng lên nếu chương bị cắt giữa chừng.
-- **`reasoning_effort`**: `"off"` để tắt suy luận cho nhanh, hoặc `low` / `medium` / `high`. Một số model trong LM Studio vẫn suy luận dù đã tắt; khi đó hãy tắt ngay trong LM Studio.
+- **`reasoning_effort`**: `"off"` để tắt suy luận cho nhanh, hoặc `low` / `medium` / `high`. Một số model trong LM Studio vẫn suy luận dù đã tắt; khi đó hãy tắt ngay trong LM Studio. Riêng **Gemma 4 trên Ollama** nên để `"low"`: khi tắt suy luận, model này hay gọi công cụ sai định dạng và Ollama báo lỗi HTTP 500.
 - **`stream_idle_timeout`**: thời gian chờ khi server im lặng, model local mặc định `15m`. Tăng lên nếu máy chậm.
 
 ---

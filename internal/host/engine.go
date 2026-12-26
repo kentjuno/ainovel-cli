@@ -696,6 +696,9 @@ func (e *engine) failureFacts(kind string, inst *flow.Instruction, workerErr err
 		if f.ErrorKind == "" {
 			f.ErrorKind = "unknown"
 		}
+		if errors.Is(workerErr, agentcore.ErrStopGuard) || f.ErrorKind == notify.KindStopGuard {
+			f.Error += "（模型连续多轮未调用必要工具就结束，系统主动终止了本轮；不是服务商拒答或内容审核）"
+		}
 	}
 	missing, err := e.store.FoundationMissing()
 	if err != nil {

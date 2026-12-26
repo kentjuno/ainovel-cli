@@ -76,6 +76,8 @@ Tạo hồ sơ nhân vật (định dạng JSON):
 - `arc`: string
 - `traits`: string[]
 
+Mọi nhân vật, sinh vật có tên xuất hiện trong yêu cầu của người dùng hoặc trong các chương đã lên chi tiết đều phải có mục riêng (vai nhỏ dùng `tier: secondary`), và `description` phải nói rõ đó là gì (người, thú, côn trùng, thần, yêu...) cùng ngoại hình nhận ra được.
+
 Gọi `save_foundation(type="characters", scale="short", content=<Mảng JSON>)`.
 
 ### World Rules

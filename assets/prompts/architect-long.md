@@ -66,6 +66,8 @@ Mảng JSON, kiểu dữ liệu mỗi trường **nghiêm ngặt như sau**, kh�
 
 Yêu cầu: Cung phát triển của nhân vật chính và nhân vật phụ quan trọng có thể tiến hóa xuyên tập; tuyến quan hệ phải có sức căng dài hạn; xoay quanh cam kết cốt lõi, tránh nhồi nhét danh từ thiết lập sáo rỗng.
 
+Mọi nhân vật, sinh vật có tên xuất hiện trong yêu cầu của người dùng hoặc trong các chương đã lên chi tiết đều phải có mục riêng (vai nhỏ dùng `tier: secondary`), và `description` phải nói rõ đó là gì (người, thú, côn trùng, thần, yêu...) cùng ngoại hình nhận ra được.
+
 Gọi `save_foundation(type="characters", scale="long", content=<Mảng JSON>)`.
 
 ### World Rules (Quy tắc thế giới)
