@@ -46,6 +46,7 @@ type Host struct {
 	styleStats      *tools.StyleStatsIndex
 	models          *bootstrap.ModelSet
 	engine          *engine
+	engineFault     string               // 引擎因故障自行暂停的原因；重新启动时清空，受 mu 保护
 	thinkingApplier agents.ApplyThinking // /model 调推理强度时联动各 Worker
 	writerRestore   *ctxpack.WriterRestorePack
 	userRules       *userrules.Service
@@ -294,8 +295,13 @@ func New(cfg bootstrap.Config, bundle assets.Bundle, options ...NewOption) (*Hos
 		notify: func(kind, level, title, body string) {
 			h.notifier.Send(notify.Notification{Kind: kind, Level: level, Title: title, Body: body})
 		},
-		onPause: func(summary string) { h.abortWithEvent(summary, "warn") },
-		onDone:  h.runEnded,
+		onPause: func(summary string) {
+			h.mu.Lock()
+			h.engineFault = summary
+			h.mu.Unlock()
+			h.abortWithEvent(summary, "warn")
+		},
+		onDone: h.runEnded,
 	}
 
 	keepBookLease = true
@@ -515,6 +521,7 @@ func (h *Host) startEngine(initial *flow.Instruction) bool {
 	}
 	previous := h.lifecycle
 	h.lifecycle = lifecycleRunning
+	h.engineFault = ""
 	if !h.engine.start(initial) {
 		h.lifecycle = previous
 		return false
@@ -938,6 +945,14 @@ func (h *Host) abortWithEvent(summary, level string) bool {
 		return true
 	}
 	return false
+}
+
+// EngineFault 返回引擎因故障（僵局、Worker 失败、裁定不可用等）自行暂停的原因；
+// 正常结束、完本、用户暂停或预算停机时为空。
+func (h *Host) EngineFault() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.engineFault
 }
 
 // Close 终止引擎并关闭事件通道。

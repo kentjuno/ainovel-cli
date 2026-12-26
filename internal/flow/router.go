@@ -12,6 +12,7 @@ package flow
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
@@ -95,6 +96,21 @@ type State struct {
 	ReviewRecheck *domain.ReviewEntry
 }
 
+// foundationTypes 把缺项换成规划师应提交的 save_foundation type。长篇的大纲是分层的，
+// 缺项名仍叫 outline；照抄会让规划师交出扁平大纲。
+func foundationTypes(s State) []string {
+	types := slices.Clone(s.FoundationMissing)
+	for i, name := range types {
+		switch {
+		case name == "outline" && plannerForTier(s.PlanningTier) == "architect_long":
+			types[i] = "layered_outline"
+		case name == "compass":
+			types[i] = "update_compass"
+		}
+	}
+	return types
+}
+
 // Route 根据事实返回下一步确定性指令；返回 nil 由 Engine 按调用上下文处理。
 //
 // 决策优先级（互斥，自上而下匹配第一个）：
@@ -126,7 +142,7 @@ func Route(s State) *Instruction {
 	//    尚未落盘任何设定（选型是语义判断），由 Engine 的 planStartFallback 补裁。
 	if p.Phase != domain.PhaseWriting {
 		if len(s.FoundationMissing) > 0 && s.PlanningTier != "" {
-			task := fmt.Sprintf("补齐基础设定与作品信息缺项：%s；book 使用 save_book，其余基础设定使用 save_foundation 落盘", strings.Join(s.FoundationMissing, "、"))
+			task := fmt.Sprintf("补齐基础设定与作品信息缺项：%s；book 使用 save_book，其余基础设定使用 save_foundation 逐项落盘，type 填缺项名", strings.Join(foundationTypes(s), "、"))
 			if len(s.FoundationMissing) == 1 && s.FoundationMissing[0] == "foundation_audit" {
 				task = "基础设定已齐全：重新调用 novel_context 读取全部已落盘工件与 foundation_status.fingerprint，审查跨文件语义一致性后调用 audit_foundation；有问题先修正并重新审查"
 			}

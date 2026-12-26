@@ -34,8 +34,10 @@ func (t *SaveFoundationTool) ReadOnly(_ json.RawMessage) bool        { return fa
 func (t *SaveFoundationTool) ConcurrencySafe(_ json.RawMessage) bool { return false }
 
 func (t *SaveFoundationTool) Schema() map[string]any {
+	// type 不标 Required：缺失时框架会在 Execute 之前拦下，只回一句“参数缺失”，小模型
+	// 会原样重发。改由 resolveFoundationInput 按内容认出类型，认不出再给带示例的报错。
 	return schema.Object(
-		schema.Property("type", schema.Enum("设定类型", "premise", "outline", "layered_outline", "characters", "world_rules", "append_volume", "update_compass", "complete_book")).Required(),
+		schema.Property("type", schema.Enum("必填。设定类型，与 content 并列", "premise", "outline", "layered_outline", "characters", "world_rules", "append_volume", "update_compass", "compass", "complete_book")),
 		schema.Property("content", map[string]any{
 			"description": "内容。premise 传 Markdown 字符串；其他类型直接传 JSON 数组或对象即可，也兼容传 JSON 字符串。",
 		}).Required(),
@@ -64,6 +66,10 @@ func (t *SaveFoundationTool) Execute(_ context.Context, args json.RawMessage) (j
 		default:
 			return nil, fmt.Errorf("invalid scale %q, expected short/mid/long: %w", a.Scale, errs.ErrToolArgs)
 		}
+	}
+
+	if a.Type, content, err = resolveFoundationInput(a.Type, content); err != nil {
+		return nil, err
 	}
 
 	result := map[string]any{"saved": true, "type": a.Type, "scale": a.Scale}
@@ -416,21 +422,6 @@ func foundationArtifact(t string) string {
 	default:
 		return ""
 	}
-}
-
-// decodeFoundationJSON 解析 save_foundation 的 content 字段，失败时附上行列位置
-// 和最常见的修复提示，让 LLM 下一次重试能直接定位而不是盲猜。
-func decodeFoundationJSON(typeName, content string, out any) error {
-	err := json.Unmarshal([]byte(content), out)
-	if err == nil {
-		return nil
-	}
-	hint := `常见原因：字符串值中的双引号未转义为 \", 换行未转义为 \n, 或对象字段间漏了逗号。请整段重新生成一次。`
-	if se, ok := err.(*json.SyntaxError); ok {
-		line, col := offsetToLineCol(content, int(se.Offset))
-		return fmt.Errorf("parse %s JSON (line %d col %d): %w — %s", typeName, line, col, err, hint)
-	}
-	return fmt.Errorf("parse %s JSON: %w — %s", typeName, err, hint)
 }
 
 func offsetToLineCol(s string, offset int) (int, int) {
