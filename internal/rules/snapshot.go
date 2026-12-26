@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -62,7 +63,7 @@ func (s Snapshot) Payload() map[string]any {
 // BuildSnapshot 把按优先级（低→高）排好的候选确定性合并成快照。
 //
 // 合并规则（全部 Go 侧确定性，不交给 LLM）：
-//   - structured：按字段覆盖，高优先级来源覆盖低优先级；fatigue_words 按词叠加
+//   - structured：genre 高优先级覆盖低优先级；forbidden_chars / forbidden_phrases 取并集；fatigue_words 按词叠加
 //   - preferences：不覆盖，按来源顺序拼接（高优先级在后），带来源标题
 //   - 空值/零值视为字段缺失，不覆盖已有值（sanitizeStructured）
 //   - 任一来源 Degraded → 快照 status=degraded
@@ -78,12 +79,8 @@ func BuildSnapshot(cands []Candidate) Snapshot {
 		if s.Genre != "" {
 			snap.Structured.Genre = s.Genre
 		}
-		if len(s.ForbiddenChars) > 0 {
-			snap.Structured.ForbiddenChars = s.ForbiddenChars
-		}
-		if len(s.ForbiddenPhrases) > 0 {
-			snap.Structured.ForbiddenPhrases = s.ForbiddenPhrases
-		}
+		snap.Structured.ForbiddenChars = mergeStrings(snap.Structured.ForbiddenChars, s.ForbiddenChars)
+		snap.Structured.ForbiddenPhrases = mergeStrings(snap.Structured.ForbiddenPhrases, s.ForbiddenPhrases)
 		if len(s.FatigueWords) > 0 {
 			snap.Structured.FatigueWords = mergeFatigueWords(snap.Structured.FatigueWords, s.FatigueWords)
 		}
@@ -110,7 +107,7 @@ func BuildSnapshot(cands []Candidate) Snapshot {
 // OverlaySnapshot 把一个高优先级候选叠加到已有快照上（候选胜出）。
 //
 // 用于运行中 Arbiter rules 动作：不重新归一化所有来源，只把新规则覆盖进当前快照——
-// structured 按字段覆盖、preferences 追加一段、sources/uncertain 累加、降级传播。
+// structured 的合并规则与 BuildSnapshot 相同、preferences 追加一段、sources/uncertain 累加、降级传播。
 func OverlaySnapshot(base Snapshot, cand Candidate) Snapshot {
 	out := base
 	out.Version = SnapshotVersion
@@ -118,12 +115,8 @@ func OverlaySnapshot(base Snapshot, cand Candidate) Snapshot {
 	if s.Genre != "" {
 		out.Structured.Genre = s.Genre
 	}
-	if len(s.ForbiddenChars) > 0 {
-		out.Structured.ForbiddenChars = s.ForbiddenChars
-	}
-	if len(s.ForbiddenPhrases) > 0 {
-		out.Structured.ForbiddenPhrases = s.ForbiddenPhrases
-	}
+	out.Structured.ForbiddenChars = mergeStrings(out.Structured.ForbiddenChars, s.ForbiddenChars)
+	out.Structured.ForbiddenPhrases = mergeStrings(out.Structured.ForbiddenPhrases, s.ForbiddenPhrases)
 	if len(s.FatigueWords) > 0 {
 		out.Structured.FatigueWords = mergeFatigueWords(cloneFatigue(out.Structured.FatigueWords), s.FatigueWords)
 	}
@@ -148,6 +141,19 @@ func OverlaySnapshot(base Snapshot, cand Candidate) Snapshot {
 		out.Status = StatusDegraded
 	}
 	return out
+}
+
+// mergeStrings hợp nhất danh sách cấm, bỏ mục trùng và giữ thứ tự. Mỗi nguồn chỉ khai
+// báo điều cấm của riêng nó nên nguồn sau không được xóa điều cấm của nguồn trước.
+// Luôn trả về slice mới để không ghi đè lên snapshot gốc.
+func mergeStrings(base, extra []string) []string {
+	var merged []string
+	for _, item := range slices.Concat(base, extra) {
+		if !slices.Contains(merged, item) {
+			merged = append(merged, item)
+		}
+	}
+	return merged
 }
 
 // mergeFatigueWords 按词叠加疲劳词阈值，src 覆盖 dst 中的同词阈值（就近优先）。
