@@ -15,8 +15,9 @@ import (
 )
 
 // MigrateLegacyBaseline 从旧版业务投影逆向生成缺失的章节记录；已有记录只补回旧版返工
-// 丢掉的伏笔埋设。会话日志不是作品事实，因此不参与迁移。保存前正向投影一次与原状态
-// 比对，有出入只记日志：升级不改磁盘上的世界状态，也不因此拦住用户。
+// 丢掉的伏笔埋设，并给占位伏笔 id 改名。会话日志不是作品事实，因此不参与迁移。保存前
+// 正向投影一次与原状态比对，有出入只记日志，不因此拦住用户。磁盘上的世界状态只有伏笔
+// 账本会随改名更新，否则后续章节无法再用合法 id 找回这些伏笔。
 func MigrateLegacyBaseline(st *store.Store) error {
 	progress, err := st.Progress.Load()
 	if err != nil {
@@ -45,15 +46,35 @@ func MigrateLegacyBaseline(st *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("读取伏笔账本: %w", err)
 	}
-	updated := restoreDroppedPlants(existing, ledger)
+	renamed, ledger, ledgerChanged := renamePlaceholderForeshadow(existing, ledger)
+	restored := restoreDroppedPlants(existing, ledger)
+	for _, record := range restored {
+		delete(renamed, record.Chapter)
+	}
+	updated := restored
+	for _, record := range existing {
+		if renamed[record.Chapter] {
+			updated = append(updated, record)
+		}
+	}
+	// 账本最后写：中途崩溃时它仍保留占位 id，重跑才能认出 advance/resolve 的指向。
+	save := func(records []domain.ChapterRecord) error {
+		if err := saveBaseline(st, records); err != nil || !ledgerChanged {
+			return err
+		}
+		if err := st.World.SaveForeshadowLedger(ledger); err != nil {
+			return fmt.Errorf("保存伏笔账本: %w", err)
+		}
+		return nil
+	}
 	if len(missing) == 0 {
 		if err := ValidateRecords(existing); err != nil {
 			return err
 		}
-		return saveBaseline(st, updated)
+		return save(updated)
 	}
 
-	previous, err := loadLegacyProjection(st, chapters, progress)
+	previous, err := loadLegacyProjection(st, chapters, progress, ledger)
 	if err != nil {
 		return err
 	}
@@ -92,7 +113,7 @@ func MigrateLegacyBaseline(st *store.Store) error {
 			updated = append(updated, *record)
 		}
 	}
-	return saveBaseline(st, updated)
+	return save(updated)
 }
 
 func saveBaseline(st *store.Store, records []domain.ChapterRecord) error {
@@ -138,9 +159,9 @@ func restoreDroppedPlants(records []domain.ChapterRecord, ledger []domain.Foresh
 	return updated
 }
 
-func loadLegacyProjection(st *store.Store, chapters []int, progress *domain.Progress) (projection, error) {
+func loadLegacyProjection(st *store.Store, chapters []int, progress *domain.Progress, ledger []domain.ForeshadowEntry) (projection, error) {
 	result := projection{
-		hookHistory: progress.HookHistory, strandHistory: progress.StrandHistory,
+		hookHistory: progress.HookHistory, strandHistory: progress.StrandHistory, foreshadow: ledger,
 	}
 	for _, chapter := range chapters {
 		summary, err := st.Summaries.LoadSummary(chapter)
@@ -157,9 +178,6 @@ func loadLegacyProjection(st *store.Store, chapters []int, progress *domain.Prog
 	var err error
 	if result.timeline, err = st.World.LoadTimeline(); err != nil {
 		return result, fmt.Errorf("读取时间线: %w", err)
-	}
-	if result.foreshadow, err = st.World.LoadForeshadowLedger(); err != nil {
-		return result, fmt.Errorf("读取伏笔账本: %w", err)
 	}
 	if result.relationships, err = st.World.LoadRelationships(); err != nil {
 		return result, fmt.Errorf("读取人物关系: %w", err)

@@ -92,7 +92,7 @@ func Validate(facts domain.ChapterFacts) error {
 		if strings.TrimSpace(update.ID) == "" {
 			return fmt.Errorf("foreshadow_updates[%d].id is required", i)
 		}
-		if placeholderForeshadowID(update.ID) {
+		if IsPlaceholderForeshadowID(update.ID) {
 			return fmt.Errorf(
 				"foreshadow_updates[%d].id = %q 是占位符，不是标识符。每条伏笔要一个唯一且稳定的 id"+
 					"（如 FORESHADOW_OBSERVER、jade-pendant），后续章节靠它 advance/resolve；"+
@@ -156,7 +156,8 @@ var placeholderForeshadowIDs = map[string]struct{}{
 	"auto": {}, "id": {}, "-": {}, "n/a": {}, "na": {}, "unknown": {}, "?": {},
 }
 
-func placeholderForeshadowID(id string) bool {
+// IsPlaceholderForeshadowID 判断 id 是否只是占位词，不能标识一条伏笔。
+func IsPlaceholderForeshadowID(id string) bool {
 	_, ok := placeholderForeshadowIDs[strings.ToLower(strings.TrimSpace(id))]
 	return ok
 }
