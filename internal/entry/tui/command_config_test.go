@@ -228,14 +228,14 @@ func TestParseContextWindowInput(t *testing.T) {
 		"1.5m": 1500000, "200000": 200000,
 	}
 	for input, want := range cases {
-		got, err := parseContextWindowInput(input)
+		got, err := bootstrap.ParseTokenCount(input)
 		if err != nil || got != want {
-			t.Errorf("parseContextWindowInput(%q) = %d, %v; want %d", input, got, err, want)
+			t.Errorf("bootstrap.ParseTokenCount(%q) = %d, %v; want %d", input, got, err, want)
 		}
 	}
 	for _, input := range []string{"-1", "abc", "0.5"} {
-		if _, err := parseContextWindowInput(input); err == nil {
-			t.Errorf("parseContextWindowInput(%q) should fail", input)
+		if _, err := bootstrap.ParseTokenCount(input); err == nil {
+			t.Errorf("bootstrap.ParseTokenCount(%q) should fail", input)
 		}
 	}
 }
@@ -527,4 +527,40 @@ func TestProviderMenuIsTwoLevel(t *testing.T) {
 			t.Fatalf("新增目录不应包含已配置的 %q", c.preset.Name)
 		}
 	}
+}
+
+func TestModelListEditsMaxOutput(t *testing.T) {
+	st := &modelConfigState{step: configStepModels, editModelIdx: -1,
+		models: []bootstrap.ModelConfig{{Name: "m1", ContextWindow: 65536}}, modelOrigins: []string{"m1"}}
+	m := Model{modelConfig: st}
+	m.handleModelConfigKey(tea.KeyMsg{Type: tea.KeyRight})
+	m.handleModelConfigKey(tea.KeyMsg{Type: tea.KeyRight})
+	m.handleModelConfigKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if st.editingField != configModelOutputField {
+		t.Fatalf("cột thứ ba phải sửa giới hạn đầu ra, field=%q", st.editingField)
+	}
+	st.input.SetValue("16K")
+	m.handleModelConfigKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if st.models[0].MaxOutputTokens != 16000 || st.models[0].ContextWindow != 65536 {
+		t.Fatalf("model sau khi sửa: %#v", st.models[0])
+	}
+	if plain := ansi.Strip(renderModelConfigModal(120, st)); !strings.Contains(plain, "16K") {
+		t.Fatalf("bảng model phải hiện giới hạn đầu ra:\n%s", plain)
+	}
+}
+
+func TestLocalPresetUsesLocalProtocol(t *testing.T) {
+	state := &modelConfigState{editModelIdx: -1}
+	state.buildProviderMenus()
+	for _, choice := range state.presetChoices {
+		if choice.preset == nil || choice.preset.Name != "lmstudio" {
+			continue
+		}
+		state.applyProviderChoice(choice)
+		if draft := state.draft(); draft.Type != bootstrap.ProviderTypeLocal || draft.BaseURL == "" || !state.apiKeyOptional {
+			t.Fatalf("LM Studio phải dùng giao thức local: %+v", draft)
+		}
+		return
+	}
+	t.Fatal("danh sách Provider phải có LM Studio")
 }

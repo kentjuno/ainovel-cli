@@ -506,13 +506,47 @@ func (e *engine) runWorker(ctx context.Context, inst *flow.Instruction) error {
 	runCtx := agentcore.WithToolProgress(ctx, func(p agentcore.ProgressPayload) {
 		e.observer.workerProgress(p)
 	})
-	_, err := e.workers.Run(runCtx, inst.Agent, inst.Task)
+	task, err := e.workerTask(inst)
+	if err != nil {
+		e.observer.dispatchFinish(inst.Agent, err)
+		return err
+	}
+	_, err = e.workers.Run(runCtx, inst.Agent, task)
 	if err == nil {
 		// 成功即清失败追踪:同键的下一次失败重新享有"先重试一次"额度。
 		e.failedKey = ""
 	}
 	e.observer.dispatchFinish(inst.Agent, err)
 	return err
+}
+
+// workerTask 给规划师的任务附上用户的原始需求。启动裁定的 task 是模型转述，会丢细节
+// 甚至写反事实；补齐缺项、扩弧、续卷的任务里则完全没有需求。不写回 inst.Task：
+// 它是僵局判定的键，也会进入界面和裁定事实。
+func (e *engine) workerTask(inst *flow.Instruction) (string, error) {
+	if inst.Agent != "architect_long" && inst.Agent != "architect_short" {
+		return inst.Task, nil
+	}
+	meta, err := e.store.RunMeta.Load()
+	if err != nil {
+		return "", fmt.Errorf("load start prompt: %w", err)
+	}
+	if meta == nil || strings.TrimSpace(meta.StartPrompt) == "" || strings.Contains(inst.Task, meta.StartPrompt) {
+		return inst.Task, nil
+	}
+	progress, err := e.store.Progress.Load()
+	if err != nil {
+		return "", fmt.Errorf("load progress: %w", err)
+	}
+	// 规划期的设定都出自这份需求，冲突即转述错误；写作期的设定可能已按用户后来的
+	// 干预改过，再拿最初的需求去压它会把用户的修改改回去。
+	priority := "上面的任务或已落盘设定与它冲突时，以原文为准"
+	if progress != nil && progress.Phase == domain.PhaseWriting {
+		priority = "已落盘设定、已写正文和上面的任务可能包含用户后来的修改，冲突时以它们为准；它们没有提到的部分按原文"
+	}
+	return inst.Task + "\n\n用户的原始创作需求（逐字原文。" + priority +
+		"。它只说明这本书要写成什么样，不扩大本次任务的范围）：\n" +
+		"<user_requirement>\n" + meta.StartPrompt + "\n</user_requirement>", nil
 }
 
 // handleWorkerError 对同一指令先重试一次，再把错误类型和当前事实交给 Arbiter。
@@ -661,6 +695,9 @@ func (e *engine) failureFacts(kind string, inst *flow.Instruction, workerErr err
 		f.ErrorKind = errorKind(workerErr, f.Error)
 		if f.ErrorKind == "" {
 			f.ErrorKind = "unknown"
+		}
+		if errors.Is(workerErr, agentcore.ErrStopGuard) || f.ErrorKind == notify.KindStopGuard {
+			f.Error += "（模型连续多轮未调用必要工具就结束，系统主动终止了本轮；不是服务商拒答或内容审核）"
 		}
 	}
 	missing, err := e.store.FoundationMissing()

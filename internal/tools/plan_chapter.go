@@ -3,8 +3,11 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 
 	"github.com/voocel/agentcore/schema"
 	"github.com/voocel/ainovel-cli/internal/domain"
@@ -34,8 +37,8 @@ func (t *PlanChapterTool) ConcurrencySafe(_ json.RawMessage) bool { return false
 func (t *PlanChapterTool) Schema() map[string]any {
 	return schema.Object(
 		schema.Property("chapter", schema.Int("章节号")).Required(),
-		schema.Property("title", schema.String("暂定章节标题；写作后可按正文调整")).Required(),
-		schema.Property("goal", schema.String("本章目标")).Required(),
+		schema.Property("title", schema.String("暂定章节标题；写作后可按正文调整。省略则沿用大纲标题")),
+		schema.Property("goal", schema.String("本章目标。省略则沿用大纲的核心事件")),
 		schema.Property("conflict", schema.String("核心冲突")).Required(),
 		schema.Property("hook", schema.String("章末钩子")).Required(),
 		schema.Property("emotion_arc", schema.String("情绪曲线")),
@@ -83,6 +86,9 @@ func (t *PlanChapterTool) Execute(_ context.Context, args json.RawMessage) (json
 		return nil, err
 	}
 
+	if err := t.fillFromOutline(&plan); err != nil {
+		return nil, err
+	}
 	if err := t.store.Drafts.SaveChapterPlan(plan); err != nil {
 		return nil, fmt.Errorf("save chapter plan: %w", err)
 	}
@@ -108,6 +114,30 @@ func (t *PlanChapterTool) Execute(_ context.Context, args json.RawMessage) (json
 		"chapter":   plan.Chapter,
 		"next_step": "立即调用 draft_chapter(chapter=本章节号, content=完整正文字符串) 写入正文，不要重复规划同一章",
 	})
+}
+
+// fillFromOutline lấy tiêu đề và mục tiêu từ đại cương khi model bỏ sót: đại cương đã
+// có sẵn hai mục này cho từng chương, không đáng tốn thêm một lượt gọi.
+func (t *PlanChapterTool) fillFromOutline(plan *domain.ChapterPlan) error {
+	if strings.TrimSpace(plan.Title) != "" && strings.TrimSpace(plan.Goal) != "" {
+		return nil
+	}
+	entry, err := t.store.Outline.GetChapterOutline(plan.Chapter)
+	if err != nil && !errors.Is(err, store.ErrOutlineChapterNotFound) && !os.IsNotExist(err) {
+		return fmt.Errorf("load chapter outline: %w: %w", errs.ErrStoreRead, err)
+	}
+	if entry != nil {
+		if strings.TrimSpace(plan.Title) == "" {
+			plan.Title = entry.Title
+		}
+		if strings.TrimSpace(plan.Goal) == "" {
+			plan.Goal = entry.CoreEvent
+		}
+	}
+	if strings.TrimSpace(plan.Title) == "" || strings.TrimSpace(plan.Goal) == "" {
+		return fmt.Errorf("缺少 title 或 goal，且大纲第 %d 章没有可沿用的内容；请补齐后重新调用: %w", plan.Chapter, errs.ErrToolArgs)
+	}
+	return nil
 }
 
 func decodeChapterPlanArgs(args json.RawMessage) (domain.ChapterPlan, error) {

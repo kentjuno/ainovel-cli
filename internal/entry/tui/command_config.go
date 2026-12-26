@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +29,7 @@ const (
 const (
 	configModelNameField   = "model_name"
 	configModelWindowField = "model_window"
+	configModelOutputField = "model_output"
 )
 
 type configProviderChoice struct {
@@ -166,7 +166,7 @@ func (s *modelConfigState) applyProviderChoice(choice configProviderChoice) {
 		return
 	}
 	s.provider = choice.preset.Name
-	s.providerType = ""
+	s.providerType = choice.preset.Type
 	s.baseURL = choice.preset.BaseURL
 	s.apiKeyOptional = choice.preset.APIKeyOptional
 	s.step = configStepHub
@@ -397,6 +397,14 @@ func (s *modelConfigState) beginModelEdit(idx, column int) tea.Cmd {
 		s.editingField = configModelNameField
 		return s.startTextInput(s.models[idx].Name, "Tên/ID Model", false)
 	}
+	if column == 2 {
+		s.editingField = configModelOutputField
+		value := ""
+		if output := s.models[idx].MaxOutputTokens; output > 0 {
+			value = strconv.Itoa(output)
+		}
+		return s.startTextInput(value, "auto / 16K", false)
+	}
 	s.editingField = configModelWindowField
 	value := ""
 	if window := s.models[idx].ContextWindow; window > 0 {
@@ -441,7 +449,7 @@ func (s *modelConfigState) finishModelEdit() (tea.Cmd, bool) {
 		}
 		return nil, true
 	case configModelWindowField:
-		window, err := parseContextWindowInput(s.input.Value())
+		window, err := bootstrap.ParseTokenCount(s.input.Value())
 		if err != nil {
 			s.message = err.Error()
 			return nil, false
@@ -450,6 +458,17 @@ func (s *modelConfigState) finishModelEdit() (tea.Cmd, bool) {
 		s.input.Blur()
 		s.editingField = ""
 		s.addingModel = false
+		s.message = bootstrap.ContextWindowWarning(window)
+		return nil, true
+	case configModelOutputField:
+		output, err := bootstrap.ParseTokenCount(s.input.Value())
+		if err != nil {
+			s.message = err.Error()
+			return nil, false
+		}
+		s.models[idx].MaxOutputTokens = output
+		s.input.Blur()
+		s.editingField = ""
 		s.message = ""
 		return nil, true
 	}
@@ -700,9 +719,9 @@ func (m Model) handleModelConfigKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if state.cursor < len(state.models) {
 			switch msg.Type {
 			case tea.KeyLeft:
-				state.modelColumn = 0
+				state.modelColumn = max(0, state.modelColumn-1)
 			case tea.KeyRight:
-				state.modelColumn = 1
+				state.modelColumn = min(2, state.modelColumn+1)
 			case tea.KeyDelete:
 				state.deleteModel(state.cursor)
 				return m, nil
@@ -724,7 +743,7 @@ func (m Model) handleModelConfigKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-var configProtocols = []string{"openai", "anthropic", "gemini"}
+var configProtocols = []string{"openai", bootstrap.ProviderTypeLocal, "anthropic", "gemini"}
 var configAPIs = []string{"chat", "responses"}
 
 func protocolIndex(protocol string) int {
@@ -747,30 +766,6 @@ func moveConfigCursor(state *modelConfigState, msg tea.KeyMsg, total int) {
 	case tea.KeyDown:
 		state.cursor = (state.cursor + 1) % total
 	}
-}
-
-func parseContextWindowInput(input string) (int, error) {
-	value := strings.ToLower(strings.TrimSpace(input))
-	if value == "" || value == "0" || value == "auto" {
-		return 0, nil
-	}
-	multiplier := float64(1)
-	if strings.HasSuffix(value, "k") {
-		multiplier = 1000
-		value = strings.TrimSpace(strings.TrimSuffix(value, "k"))
-	} else if strings.HasSuffix(value, "m") {
-		multiplier = 1_000_000
-		value = strings.TrimSpace(strings.TrimSuffix(value, "m"))
-	}
-	number, err := strconv.ParseFloat(value, 64)
-	if err != nil || number <= 0 {
-		return 0, fmt.Errorf("cửa sổ ngữ cảnh vui lòng nhập số nguyên dương, 128K, 1M hoặc để trống để tự động")
-	}
-	result := number * multiplier
-	if result > float64(math.MaxInt) || math.Trunc(result) != result {
-		return 0, fmt.Errorf("cửa sổ ngữ cảnh vượt quá giới hạn số nguyên")
-	}
-	return int(result), nil
 }
 
 func renderModelConfigModal(width int, state *modelConfigState) string {
@@ -864,15 +859,16 @@ func appendWrappedConfigText(lines []string, text string, width int, style lipgl
 
 func renderModelConfigRows(state *modelConfigState, contentW int) []string {
 	state.ensureModelOrigins()
-	contextW := 16
-	refsW := 16
-	nameW := contentW - 2 - contextW - refsW - 4
+	contextW := 15
+	outputW := 7
+	refsW := 11
+	nameW := contentW - 2 - contextW - outputW - refsW - 6
 	if nameW < 20 {
 		refsW = 0
-		nameW = max(12, contentW-2-contextW-2)
+		nameW = max(12, contentW-2-contextW-outputW-4)
 	}
 
-	header := "  " + padConfigCell("Tên/ID Model", nameW) + "  " + padConfigCell("Cửa sổ ngữ cảnh", contextW)
+	header := "  " + padConfigCell("Tên/ID Model", nameW) + "  " + padConfigCell("Cửa sổ ngữ cảnh", contextW) + "  " + padConfigCell("Đầu ra", outputW)
 	if refsW > 0 {
 		header += "  " + padConfigCell("Vai trò gán", refsW)
 	}
@@ -902,14 +898,26 @@ func renderModelConfigRows(state *modelConfigState, contentW int) []string {
 			window = formatContextWindow(model.ContextWindow)
 		}
 		window = padConfigCell(window, contextW)
+		output := "Tự động"
+		if model.MaxOutputTokens > 0 {
+			output = formatContextWindow(model.MaxOutputTokens)
+		}
+		output = padConfigCell(output, outputW)
 
 		nameCell := lipgloss.NewStyle().Foreground(bodyTextColor).Render(name)
 		windowCell := lipgloss.NewStyle().Foreground(colorDim).Render(window)
+		outputCell := lipgloss.NewStyle().Foreground(colorDim).Render(output)
 		if selected && state.modelColumn == 0 {
 			nameCell = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(name)
 		}
 		if selected && state.modelColumn == 1 {
 			windowCell = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(window)
+		}
+		if selected && state.modelColumn == 2 {
+			outputCell = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(output)
+		}
+		if state.editModelIdx == i && state.editingField == configModelOutputField {
+			outputCell = renderConfigInputCell(&state.input, outputW)
 		}
 		if state.editModelIdx == i && state.editingField == configModelNameField {
 			nameCell = renderConfigInputCell(&state.input, nameW)
@@ -918,7 +926,7 @@ func renderModelConfigRows(state *modelConfigState, contentW int) []string {
 			windowCell = renderConfigInputCell(&state.input, contextW)
 		}
 
-		line := marker + nameCell + "  " + windowCell
+		line := marker + nameCell + "  " + windowCell + "  " + outputCell
 		if refsW > 0 {
 			identity := state.modelOrigins[i]
 			if identity == "" {

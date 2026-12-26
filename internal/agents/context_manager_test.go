@@ -9,6 +9,7 @@ import (
 
 	"github.com/voocel/agentcore"
 	corecontext "github.com/voocel/agentcore/context"
+	"github.com/voocel/ainovel-cli/internal/bootstrap"
 )
 
 type stubSummaryModel struct{ calls int }
@@ -48,7 +49,7 @@ func TestRoleContextManagerSummarizesToolLoop(t *testing.T) {
 	}
 
 	model := &stubSummaryModel{}
-	projection, err := newRoleContextManager(editorContextProfile, model, 32000, "novel_context").Project(context.Background(), msgs)
+	projection, err := newRoleContextManager(editorContextProfile, model, 32000, bootstrap.CompactReserveTokens(32000), "novel_context").Project(context.Background(), msgs)
 	if err != nil {
 		t.Fatal(err)
 	}

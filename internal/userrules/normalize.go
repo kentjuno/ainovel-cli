@@ -178,7 +178,8 @@ const normalizerSystemPrompt = `你是 AI 小说写作系统的「规则归一�
 
 【保守提升——最重要】
 - 只有用户明确、无歧义时才写入 structured。
-- forbidden_chars/forbidden_phrases 是 error 级:只有「不要出现X/禁用X/别写X」这类明确禁止才提升。
+- forbidden_chars/forbidden_phrases 是 error 级:只有「不要出现X/禁用X/别写X」这类明确禁止某个字词出现的才提升。
+- 设定类否定不是禁词:「A 不是 B」「不得提前揭示 X」「不要新增 Y 势力」约束的是情节,A、B、X、Y 这些名字仍可能正当出现在正文里,一律放 preferences,不得写进 forbidden_phrases。
 - fatigue_words:只有同时给出「明确的词」和「明确的次数阈值」才提升;「少用X/别老用X」没给数字的放进 preferences,绝不自己发明阈值。
 - 字数/篇幅类意愿(「每章3000字」「短一点」)一律放 preferences:章节长度是叙事节奏问题,由创作时自然把握,不做机械检查。
 - 不可机械检查、无明确阈值、依赖语境的,一律放 preferences。

@@ -84,6 +84,7 @@ func (t *EditChapterTool) Execute(ctx context.Context, args json.RawMessage) (js
 	if a.OldString == "" {
 		return nil, fmt.Errorf("old_string 不能为空: %w", errs.ErrToolArgs)
 	}
+	a.NewString = unescapeProse(a.NewString)
 	if a.OldString == a.NewString {
 		return nil, fmt.Errorf("old_string 与 new_string 相同，无需修改: %w", errs.ErrToolArgs)
 	}

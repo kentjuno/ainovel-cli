@@ -210,8 +210,9 @@ func BuildWorkers(
 	// Architect / Editor 的 ContextManager 每次运行按当前模型重建，窗口随模型 swap 跟随。
 	roleContextFactory := func(profile roleContextProfile) func(agentcore.ChatModel) agentcore.ContextManager {
 		return func(model agentcore.ChatModel) agentcore.ContextManager {
-			window, _ := models.ResolveContextWindow(bootstrap.ModelProvider(model), bootstrap.ModelName(model))
-			return newRoleContextManager(profile, model, window, contextTool.Name())
+			provider, name := bootstrap.ModelProvider(model), bootstrap.ModelName(model)
+			window, _ := models.ResolveContextWindow(provider, name)
+			return newRoleContextManager(profile, model, window, models.ResolveCompactReserve(provider, name), contextTool.Name())
 		}
 	}
 	architectThinking, _ := ResolveThinkingForModel(architectModel, roleThinking(cfg, "architect"))
@@ -275,11 +276,12 @@ func BuildWorkers(
 		},
 		ContextManagerFactory: func(model agentcore.ChatModel) agentcore.ContextManager {
 			// 每章按当前 writer 模型重建上下文管理器。
-			window, _ := models.ResolveContextWindow(bootstrap.ModelProvider(model), bootstrap.ModelName(model))
+			provider, name := bootstrap.ModelProvider(model), bootstrap.ModelName(model)
+			window, _ := models.ResolveContextWindow(provider, name)
 			return newContextManager(contextManagerConfig{
 				Model:         model,
 				ContextWindow: window,
-				ReserveTokens: bootstrap.CompactReserveTokens(window),
+				ReserveTokens: models.ResolveCompactReserve(provider, name),
 				Agent:         "writer",
 				// 提交投影，避免后续轮次反复改写请求前缀。
 				CommitProjected: true,

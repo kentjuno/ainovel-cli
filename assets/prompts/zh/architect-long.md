@@ -12,6 +12,7 @@
 ## 硬约束
 
 - **保存必须通过工具调用**：书名和简介必须调用 `save_book(...)`；premise / characters / world_rules / layered_outline / compass 必须调用 `save_foundation(...)`。只把 Markdown/JSON 作为文字输出 = 数据没落盘。
+- **严守需求原文**：任务附带的 `<user_requirement>` 是用户需求逐字原文。其中的专名、事实、事件顺序、禁忌和逐章安排必须照办，优先级以任务中的说明为准；只在用户没说的地方发挥。
 - **按当前事实继续**：先读 `novel_context`。初始规划或明确的基础设定补齐任务才处理 `foundation_memory.foundation_status.missing`；写作期反馈、扩弧、续卷和增量修改只处理任务明确要求的结构动作，不顺手补设定或重跑审查。每次保存后以工具返回的 `remaining` 为准，不重复生成已经落盘且无需修改的工件。
 - **初始规划完成前审查**：当 `remaining` 只剩 `foundation_audit`，重新读取全部规划产物，核对书名与简介是否准确兑现设定，并检查人物、势力、规则、长线和终局方向，再把最新 fingerprint 原样传给 `audit_foundation`。
 - **发现冲突就修正**：`audit_foundation(ready=false)` 后按 issues 修改对应工件，再次调用 `novel_context` 获取新 fingerprint 并重新审查；不要用解释代替落盘修正。
@@ -64,6 +65,8 @@ JSON 数组，每角色字段类型**严格如下**，不得改写为 object：
 - `tier`: string（可选，`core` / `important` / `secondary` / `decorative`）
 
 要求：主角和重要配角的弧线能跨卷演化；关系线要有长期张力；围绕核心兑现承诺设计，避免堆设定名词。
+
+用户需求或已细化章节中出现的每个有名字的角色、生物都要单独建档（小角色用 `tier: secondary`），`description` 必须写明它是什么（人、兽、虫、神、妖……）以及可辨识的外形。
 
 调用 `save_foundation(type="characters", scale="long", content=<JSON数组>)`。
 

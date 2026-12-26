@@ -115,7 +115,14 @@ func consume(eng *host.Host, stdout, stderr io.Writer, roundHasContent bool) err
 			if !ok {
 				return nil
 			}
-			return drainPending(eng, stdout, stderr, roundHasContent)
+			if err := drainPending(eng, stdout, stderr, roundHasContent); err != nil {
+				return err
+			}
+			// 引擎卡死后停机不能以 0 退出，否则脚本会把没写完的书当成成功。
+			if fault := eng.EngineFault(); fault != "" {
+				return fmt.Errorf("truyện chưa viết xong, hệ thống đã tự dừng: %s", fault)
+			}
+			return nil
 		}
 	}
 }

@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
 	"github.com/voocel/ainovel-cli/internal/rules"
@@ -244,6 +245,29 @@ func (t *ContextTool) buildBaseContext(result map[string]any, reads *contextRead
 	}
 }
 
+// userRequirementUsage đi kèm yêu cầu gốc trong ngữ cảnh chương. Premise, nhân vật và
+// đại cương là bản tóm tắt của kiến trúc sư nên có thể thiếu chi tiết người dùng đã dặn;
+// ngược lại, yêu cầu gốc có thể cũ hơn những gì người dùng sửa về sau.
+const userRequirementUsage = "Yêu cầu gốc của người dùng, nguyên văn. Dùng để tra chi tiết mà thiết lập và đại cương không nhắc tới (ai là gì, trông thế nào, điều cấm). " +
+	"Khi mâu thuẫn, ưu tiên user_rules, thiết lập đã lưu và chính văn đã viết. Chỉ viết phần thuộc chương này; điều được dặn để dành cho chương hoặc tập sau thì không tiết lộ, không gợi ý lộ liễu."
+
+const (
+	maxUserRequirementRunes  = 12000
+	tailUserRequirementRunes = 4000
+)
+
+// clipUserRequirement giữ phần đầu và phần cuối khi yêu cầu quá dài so với cửa sổ của
+// model nhỏ: phần cuối thường là danh sách điều cấm.
+func clipUserRequirement(text string) string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) <= maxUserRequirementRunes {
+		return string(runes)
+	}
+	head := runes[:maxUserRequirementRunes-tailUserRequirementRunes]
+	tail := runes[len(runes)-tailUserRequirementRunes:]
+	return string(head) + "\n\n[… đã lược bớt đoạn giữa …]\n\n" + string(tail)
+}
+
 func (t *ContextTool) prepareChapterContext(chapter int, envelope *chapterContextEnvelope, reads *contextReads) contextBuildState {
 	state := contextBuildState{
 		chapter: chapter,
@@ -261,6 +285,12 @@ func (t *ContextTool) prepareChapterContext(chapter int, envelope *chapterContex
 		reads.require("supporting_cast", err)
 	}
 
+	if runMeta != nil && strings.TrimSpace(runMeta.StartPrompt) != "" {
+		envelope.Working["user_requirement"] = map[string]any{
+			"_usage": userRequirementUsage,
+			"text":   clipUserRequirement(runMeta.StartPrompt),
+		}
+	}
 	if runMeta != nil && runMeta.PlanningTier != "" {
 		envelope.Episodic["planning_tier"] = runMeta.PlanningTier
 	}

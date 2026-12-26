@@ -219,9 +219,9 @@ System defaults
 
 优先级高的来源覆盖低的来源。
 
-合并由 Go 确定性执行：LLM 只把单一来源的自然语言归一化成候选 `structured`/`preferences`，Go 按上面的顺序做字段覆盖与文本拼接，优先级不交给 LLM 裁定。
+合并由 Go 确定性执行：LLM 只把单一来源的自然语言归一化成候选 `structured`/`preferences`，Go 按上面的顺序做字段合并与文本拼接，优先级不交给 LLM 裁定。
 
-- `structured`：按字段覆盖，后来源的同名字段覆盖前来源。
+- `structured`：`genre` 由后来源覆盖前来源；`forbidden_chars` / `forbidden_phrases` 取各来源并集；`fatigue_words` 按词叠加，同词取后来源阈值。
 - `preferences`：不互相覆盖，按优先级顺序拼成可读文本（高优先级来源在后），让 LLM 能看到来源次序。
 
 已知局限：`preferences` 按优先级排序，但 Go 不消解冲突。长跑中若用户先后给出相互矛盾的软偏好（如先“冷静克制”后“话痨”），两条都会留在文本里，由 LLM 按次序与上下文权衡；需要确定性硬覆盖的，应表达成可机械化的 `structured` 字段。

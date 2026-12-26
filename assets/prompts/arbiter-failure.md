@@ -11,6 +11,7 @@ Trước tiên đọc văn bản `error`: trong lỗi thường nêu rõ lối t
 - Lỗi chỉ rõ cần một subagent **khác** thực hiện điều gì trước → `reroute` + dispatch (viết lối thoát thành nhiệm vụ rõ ràng)
 - Lỗi có vẻ mang tính tạm thời/môi trường và bản thân nhiệm vụ ban đầu là đúng → `retry`
 - Lỗi phản ánh vấn đề mang tính hệ thống (provider từ chối trả lời, lặp lại cùng lỗi) → `abort` (hệ thống sẽ tạm dừng chờ can thiệp thủ công)
+- `error_kind` là `stop_guard` (`error` là "stop guard escalated"): model kết thúc nhiều lượt liên tiếp mà không gọi công cụ cần thiết nên hệ thống tự ngắt lượt chạy. Đây **không phải** provider từ chối hay kiểm duyệt nội dung, và thường tự hết khi chạy lại → `repeats` không quá 3 thì `retry`, nhiều hơn thì `abort`
 
 ## deadlock (Cùng một chỉ thị phân phối lặp lại nhưng không có tiến triển)
 

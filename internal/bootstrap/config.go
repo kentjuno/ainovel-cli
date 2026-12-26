@@ -49,7 +49,7 @@ func CompactReserveTokens(window int) int {
 
 // ProviderConfig 定义单个 LLM 提供商的凭证。
 type ProviderConfig struct {
-	Type    string        `json:"type,omitempty"`     // API 协议类型（openai/anthropic/gemini），自定义代理时指定
+	Type    string        `json:"type,omitempty"`     // API 协议类型（openai/anthropic/gemini/local），自定义代理时指定
 	API     string        `json:"api,omitempty"`      // OpenAI 协议 endpoint：chat（默认）/ responses
 	APIKey  string        `json:"api_key,omitempty"`  // API Key
 	BaseURL string        `json:"base_url,omitempty"` // API Base URL
@@ -74,6 +74,9 @@ type ProviderConfig struct {
 type ModelConfig struct {
 	Name          string `json:"name"`
 	ContextWindow int    `json:"context_window,omitempty"`
+	// MaxOutputTokens là giới hạn đầu ra (max_tokens) gửi kèm mỗi request.
+	// Để trống = tự động, xem Config.ResolveMaxOutputTokens.
+	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
 	// JSONSchema 是原生结构化输出（response_format json_schema）的三态声明：
 	// 未配置=按 provider adapter 的模型级能力判断；true=用户声明该 endpoint/模型
 	// 支持（请求被拒绝时原样暴露，不静默降级）；false=强制走 prompt contract。
@@ -86,6 +89,7 @@ func (m *ModelConfig) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &legacy); err == nil {
 		m.Name = legacy
 		m.ContextWindow = 0
+		m.MaxOutputTokens = 0
 		m.JSONSchema = nil
 		return nil
 	}
@@ -386,6 +390,12 @@ func validateProviderConfigText(name string, pc ProviderConfig) error {
 		if model.ContextWindow < 0 {
 			return fmt.Errorf("provider %q model %q context_window must be >= 0: %w", name, modelName, errs.ErrConfig)
 		}
+		if model.MaxOutputTokens < 0 {
+			return fmt.Errorf("provider %q model %q max_output_tokens must be >= 0: %w", name, modelName, errs.ErrConfig)
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(pc.Type), ProviderTypeLocal) && strings.TrimSpace(pc.BaseURL) == "" {
+		return fmt.Errorf("provider %q dùng giao thức local nên cần base_url (ví dụ http://localhost:1234/v1): %w", name, errs.ErrConfig)
 	}
 	switch pc.API {
 	case "", "chat", "responses":
@@ -454,13 +464,15 @@ const (
 	CtxWindowConfig      ContextWindowSource = "config"       // 旧顶层 context_window 显式指定
 	CtxWindowRegistry    ContextWindowSource = "registry"     // OpenRouter 基线命中
 	CtxWindowDefault     ContextWindowSource = "default"      // 兜底（自定义代理/未知模型）
+	CtxWindowLocal       ContextWindowSource = "local"        // server local chưa khai báo context_window
 )
 
 // ResolveContextWindow 解析上下文压缩使用的有效窗口，按优先级：
 //  1. providers.<provider>.models[].context_window
 //  2. 旧顶层 ContextWindow（兼容已有配置）
-//  3. models.DefaultRegistry 按模型名查询（OpenRouter 基线 + 24h 刷新）
-//  4. 兜底 DefaultContextWindow（自定义代理 / 未知模型）
+//  3. Server local: DefaultLocalContextWindow (không tra registry)
+//  4. models.DefaultRegistry 按模型名查询（OpenRouter 基线 + 24h 刷新）
+//  5. 兜底 DefaultContextWindow（自定义代理 / 未知模型）
 //
 // 注意：返回值仅用于压缩阈值计算，不会缩小 LLM API 真实可发请求长度。
 func (c Config) ResolveContextWindow(provider, modelName string) (int, ContextWindowSource) {
@@ -471,6 +483,9 @@ func (c Config) ResolveContextWindow(provider, modelName string) (int, ContextWi
 	}
 	if c.ContextWindow > 0 {
 		return c.ContextWindow, CtxWindowConfig
+	}
+	if IsLocalProvider(provider, c.Providers[strings.TrimSpace(provider)]) {
+		return DefaultLocalContextWindow, CtxWindowLocal
 	}
 	if rw := models.DefaultRegistry().ResolveContextWindow(modelName); rw > 0 {
 		return rw, CtxWindowRegistry
@@ -500,6 +515,8 @@ func LogContextWindowChoice(role, model string, window int, source ContextWindow
 		slog.Info("上下文窗口（来自 provider 模型配置）", attrs...)
 	case CtxWindowDefault:
 		slog.Warn("未识别的模型，使用兜底窗口（可在 providers.<name>.models[].context_window 显式指定）", attrs...)
+	case CtxWindowLocal:
+		slog.Warn("Model local chưa khai báo context_window, tạm dùng mức an toàn (đặt trong /config hoặc providers.<name>.models[].context_window cho khớp với server)", attrs...)
 	case CtxWindowConfig:
 		slog.Info("上下文窗口（来自配置文件 context_window）", attrs...)
 	default:

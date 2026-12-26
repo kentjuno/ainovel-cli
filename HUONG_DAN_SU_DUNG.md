@@ -27,7 +27,7 @@
 - **Khuyến nghị nhất**: Đã cài đặt [Docker](https://www.docker.com/) & Docker Desktop (Windows / macOS / Linux).
 - **Hoặc Chạy từ Source**: Máy đã cài đặt [Go](https://go.dev/) ≥ 1.21.
 - **LLM**: 
-  - Máy có GPU (Nvidia VRAM ≥ 12GB) nếu muốn chạy Ollama cục bộ với model Qwen 2.5 / 3.5.
+  - Máy có GPU (Nvidia VRAM ≥ 12GB) nếu muốn chạy Ollama cục bộ với model Qwen 3.8, Gemma 4.
   - Hoặc API Key từ OpenRouter, Anthropic, Google Gemini, OpenAI, DeepSeek.
 
 ---
@@ -71,12 +71,14 @@ Tạo file `config/config.json` trong thư mục `Ainovel-cli`:
    - Mở PowerShell / Terminal và chạy:
      ```powershell
      @"
-     FROM qwen2.5:14b
+     FROM qwen3.8:27b
      PARAMETER num_ctx 65536
      "@ | Out-File -FilePath "$env:TEMP\ainovel.Modelfile" -Encoding ascii
 
      ollama create ainovel-qwen -f "$env:TEMP\ainovel.Modelfile"
      ```
+   - Chọn model theo VRAM: `qwen3.8:27b` cho card khoảng 24 GB, `gemma4:12b` cho card 12-16 GB (đổi dòng `FROM`). Context lớn tốn thêm VRAM; chạy `ollama ps` để kiểm tra model có bị đẩy sang CPU không.
+   - Nếu không tạo model riêng, Ollama có thể chỉ cấp 4096 token và cắt mất phần đầu chỉ dẫn.
 2. **Nội dung `config/config.json`**:
    ```json
    {
@@ -86,15 +88,56 @@ Tạo file `config/config.json` trong thư mục `Ainovel-cli`:
      "providers": {
        "ollama": {
          "base_url": "http://host.docker.internal:11434/v1",
-         "stream_idle_timeout": "300s"
+         "stream_idle_timeout": "15m"
        }
      },
      "context_window": 65536,
-     "thinking": "off",
+     "reasoning_effort": "off",
      "style": "default"
    }
    ```
    > ⚠️ **Lưu ý**: `context_window` trong `config.json` **bắt buộc phải khớp** với `num_ctx` đã đặt trong Modelfile của Ollama.
+
+---
+
+### Cách 1b: Dùng LM Studio, llama.cpp hoặc vLLM
+
+Ba server này dùng chung giao thức `"type": "local"`. Trong Setup Wizard hoặc `/config`, chọn đúng tên server là đủ; nếu tự viết `config.json`:
+
+```json
+{
+  "language": "vi",
+  "provider": "lmstudio",
+  "model": "TÊN_MODEL_TRÊN_SERVER",
+  "providers": {
+    "lmstudio": {
+      "type": "local",
+      "base_url": "http://localhost:1234/v1",
+      "models": [
+        { "name": "TÊN_MODEL_TRÊN_SERVER", "context_window": 65536, "max_output_tokens": 16384 }
+      ],
+      "extra_body": { "min_p": 0.05 }
+    }
+  },
+  "reasoning_effort": "off",
+  "style": "default"
+}
+```
+
+| Server | `base_url` mặc định | Đặt context ở đâu |
+|---|---|---|
+| LM Studio | `http://localhost:1234/v1` | Mục Context Length khi nạp model |
+| llama.cpp | `http://localhost:8080/v1` | `llama-server -c 65536 -np 1` |
+| vLLM | `http://localhost:8000/v1` | `--max-model-len 65536`, kèm `--enable-auto-tool-choice --tool-call-parser ...` để gọi được công cụ |
+
+Chạy app bằng Docker thì thay `localhost` bằng `host.docker.internal`.
+
+### Các mục quan trọng khi dùng model local
+
+- **`context_window`** phải khớp với context mà server thực sự cấp, không phải mức tối đa ghi trên trang model. Setup Wizard tự đọc số này từ server nếu được. Nếu không khai báo, app dùng 32768. Nên cấp ít nhất 32768, tốt nhất là 65536 trở lên.
+- **`max_output_tokens`** (trong từng model) là số token tối đa cho mỗi lần trả lời. Để trống thì model local dùng 1/4 `context_window`, model cloud dùng 65536. Tăng lên nếu chương bị cắt giữa chừng.
+- **`reasoning_effort`**: `"off"` để tắt suy luận cho nhanh, hoặc `low` / `medium` / `high`. Một số model trong LM Studio vẫn suy luận dù đã tắt; khi đó hãy tắt ngay trong LM Studio. Riêng **Gemma 4 trên Ollama** nên để `"low"`: khi tắt suy luận, model này hay gọi công cụ sai định dạng và Ollama báo lỗi HTTP 500.
+- **`stream_idle_timeout`**: thời gian chờ khi server im lặng, model local mặc định `15m`. Tăng lên nếu máy chậm.
 
 ---
 
@@ -105,14 +148,14 @@ Tạo file `config/config.json` trong thư mục `Ainovel-cli`:
 {
   "language": "vi",
   "provider": "openrouter",
-  "model": "anthropic/claude-3.5-sonnet",
+  "model": "anthropic/claude-sonnet-5.6",
   "providers": {
     "openrouter": {
       "api_key": "sk-or-v1-YOUR_OPENROUTER_API_KEY"
     }
   },
   "context_window": 128000,
-  "thinking": "off",
+  "reasoning_effort": "off",
   "style": "default"
 }
 ```
@@ -122,7 +165,7 @@ Tạo file `config/config.json` trong thư mục `Ainovel-cli`:
 {
   "language": "vi",
   "provider": "gemini",
-  "model": "gemini-2.5-pro",
+  "model": "gemini-3.5-flash",
   "providers": {
     "gemini": {
       "api_key": "YOUR_GEMINI_API_KEY"
@@ -152,7 +195,7 @@ Tạo file `config/config.json` trong thư mục `Ainovel-cli`:
 ---
 
 ### Cách 3: Phối hợp nhiều Model theo vai trò (Tối ưu chi phí & chất lượng)
-Hệ thống cho phép gán model mạnh (Claude 3.5 Sonnet / DeepSeek Reasoner) làm **Biên tập / Kiến trúc sư** và model nhanh/rẻ (DeepSeek Chat / Ollama) làm **Người viết**:
+Hệ thống cho phép gán model mạnh (Claude Sonnet / DeepSeek Reasoner) làm **Biên tập / Kiến trúc sư** và model nhanh/rẻ (DeepSeek Chat / Ollama) làm **Người viết**:
 
 ```json
 {
@@ -164,8 +207,8 @@ Hệ thống cho phép gán model mạnh (Claude 3.5 Sonnet / DeepSeek Reasoner)
     "openrouter": { "api_key": "sk-or-v1-YOUR_KEY" }
   },
   "roles": {
-    "architect": { "provider": "openrouter", "model": "anthropic/claude-3.5-sonnet" },
-    "editor": { "provider": "openrouter", "model": "anthropic/claude-3.5-sonnet" },
+    "architect": { "provider": "openrouter", "model": "anthropic/claude-sonnet-5.6" },
+    "editor": { "provider": "openrouter", "model": "anthropic/claude-sonnet-5.6" },
     "writer": { "provider": "ollama", "model": "ainovel-qwen" }
   },
   "context_window": 65536,

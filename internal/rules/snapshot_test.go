@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -93,5 +94,29 @@ func TestSystemDefaults_MatchesLegacyDefaultMD(t *testing.T) {
 	}
 	if len(d.FatigueWords) != 16 {
 		t.Fatalf("默认疲劳词应为 16 条，得到 %d", len(d.FatigueWords))
+	}
+}
+
+// Đề bài từng xóa mất bốn cụm từ cấm trong file quy tắc vì danh sách bị thay cả cụm.
+func TestForbiddenListsAreUnitedAcrossSources(t *testing.T) {
+	file := Candidate{Source: "project:van-phong.md", Structured: Structured{
+		ForbiddenPhrases: []string{"thiên địa chấn động", "vạn cổ kinh hoàng"},
+		ForbiddenChars:   []string{"—"},
+	}}
+	prompt := Candidate{Source: "startup_prompt", Structured: Structured{
+		ForbiddenPhrases: []string{"vạn cổ kinh hoàng", "bánh xe vận mệnh"},
+		ForbiddenChars:   []string{"…"},
+	}}
+	snap := BuildSnapshot([]Candidate{file, prompt})
+	want := []string{"thiên địa chấn động", "vạn cổ kinh hoàng", "bánh xe vận mệnh"}
+	if !slices.Equal(snap.Structured.ForbiddenPhrases, want) || !slices.Equal(snap.Structured.ForbiddenChars, []string{"—", "…"}) {
+		t.Fatalf("structured=%+v", snap.Structured)
+	}
+	over := OverlaySnapshot(snap, Candidate{Source: "runtime_update", Structured: Structured{ForbiddenPhrases: []string{"không khỏi rùng mình"}}})
+	if !slices.Equal(over.Structured.ForbiddenPhrases, append(slices.Clone(want), "không khỏi rùng mình")) {
+		t.Fatalf("overlay=%v", over.Structured.ForbiddenPhrases)
+	}
+	if !slices.Equal(snap.Structured.ForbiddenPhrases, want) {
+		t.Fatalf("snapshot gốc bị sửa: %v", snap.Structured.ForbiddenPhrases)
 	}
 }

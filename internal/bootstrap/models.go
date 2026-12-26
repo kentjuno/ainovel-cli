@@ -206,7 +206,7 @@ func (ms *ModelSet) Swap(role, provider, model string) error {
 	if !ok {
 		return fmt.Errorf("provider %q is not configured: %w", provider, errs.ErrConfig)
 	}
-	next, err := createModelFromConfig(provider, model, pc, make(map[string]agentcore.ChatModel))
+	next, err := createModelFromConfig(provider, model, pc, ms.config.ResolveMaxOutputTokens(provider, model), make(map[string]agentcore.ChatModel))
 	if err != nil {
 		return fmt.Errorf("切换模型失败: %w", err)
 	}
@@ -244,6 +244,13 @@ func (ms *ModelSet) ResolveContextWindow(provider, model string) (int, ContextWi
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
 	return ms.config.ResolveContextWindow(provider, model)
+}
+
+// ResolveCompactReserve là bản theo cấu hình mới nhất của Config.ResolveCompactReserve.
+func (ms *ModelSet) ResolveCompactReserve(provider, model string) int {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	return ms.config.ResolveCompactReserve(provider, model)
 }
 
 // ApplyPrepared 提交一个已成功构建的候选 ModelSet。已有 SwappableModel 的地址
@@ -306,7 +313,7 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 
 	// 创建默认模型
 	defaultPC := cfg.DefaultProviderConfig()
-	defaultModel, err := createModelFromConfig(cfg.Provider, cfg.ModelName, defaultPC, cache)
+	defaultModel, err := createModelFromConfig(cfg.Provider, cfg.ModelName, defaultPC, cfg.ResolveMaxOutputTokens(cfg.Provider, cfg.ModelName), cache)
 	if err != nil {
 		return nil, fmt.Errorf("default model: %w", err)
 	}
@@ -324,7 +331,7 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 		if !ok {
 			return nil, fmt.Errorf("role %s references unknown provider %q: %w", role, rc.Provider, errs.ErrConfig)
 		}
-		m, err := createModelFromConfig(rc.Provider, rc.Model, pc, cache)
+		m, err := createModelFromConfig(rc.Provider, rc.Model, pc, cfg.ResolveMaxOutputTokens(rc.Provider, rc.Model), cache)
 		if err != nil {
 			return nil, fmt.Errorf("role %s model: %w", role, err)
 		}
@@ -340,7 +347,7 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 			if !ok {
 				return nil, fmt.Errorf("role %s fallback references unknown provider %q: %w", role, fallback.Provider, errs.ErrConfig)
 			}
-			fm, err := createModelFromConfig(fallback.Provider, fallback.Model, fpc, cache)
+			fm, err := createModelFromConfig(fallback.Provider, fallback.Model, fpc, cfg.ResolveMaxOutputTokens(fallback.Provider, fallback.Model), cache)
 			if err != nil {
 				return nil, fmt.Errorf("role %s fallback %s/%s: %w", role, fallback.Provider, fallback.Model, err)
 			}
@@ -358,7 +365,7 @@ func NewModelSet(cfg Config) (*ModelSet, error) {
 }
 
 // createModelFromConfig 创建或复用 ChatModel 实例。
-func createModelFromConfig(providerKey, model string, pc ProviderConfig, cache map[string]agentcore.ChatModel) (agentcore.ChatModel, error) {
+func createModelFromConfig(providerKey, model string, pc ProviderConfig, maxOutput int, cache map[string]agentcore.ChatModel) (agentcore.ChatModel, error) {
 	cacheKey := providerKey + "|" + model
 	if m, ok := cache[cacheKey]; ok {
 		return m, nil
@@ -381,22 +388,39 @@ func createModelFromConfig(providerKey, model string, pc ProviderConfig, cache m
 		return nil, fmt.Errorf("provider %s stream_idle_timeout: %w: %w", providerKey, errs.ErrConfig, err)
 	}
 
-	m, err := llm.NewModel(providerType, model,
-		llm.WithAPIKey(pc.APIKey),
-		llm.WithBaseURL(pc.BaseURL),
-		llm.WithStreamIdleTimeout(streamIdle),
-		llm.WithProviderExtra(providerExtra),
-		llm.WithExtra(pc.ExtraBody),
-		// 部分上游的 tool_use id 带 '#'、':' 等字符，发出前的校验只接受 [A-Za-z0-9_-]；
-		// 归一化后 tool_result 按同一映射成对改写。
-		llm.WithClientOptions(litellm.WithMessageRepair(litellm.RepairNormalizeToolUseIDs)),
-	)
+	if pc.StreamIdleTimeout == "" && IsLocalProvider(providerKey, pc) {
+		streamIdle = defaultLocalStreamIdleTimeout
+	}
+	// 部分上游的 tool_use id 带 '#'、':' 等字符，发出前的校验只接受 [A-Za-z0-9_-]；
+	// 归一化后 tool_result 按同一映射成对改写。
+	repairToolIDs := litellm.WithMessageRepair(litellm.RepairNormalizeToolUseIDs)
+
+	var m *llm.LiteLLMAdapter
+	switch {
+	case strings.EqualFold(providerType, ProviderTypeLocal):
+		m, err = newLocalModel(model, pc, streamIdle, repairToolIDs)
+	case strings.EqualFold(providerType, "ollama"):
+		m, err = newOllamaModel(model, pc, streamIdle, repairToolIDs)
+	default:
+		m, err = llm.NewModel(providerType, model,
+			llm.WithAPIKey(pc.APIKey),
+			llm.WithBaseURL(pc.BaseURL),
+			llm.WithStreamIdleTimeout(streamIdle),
+			llm.WithProviderExtra(providerExtra),
+			llm.WithExtra(pc.ExtraBody),
+			llm.WithClientOptions(repairToolIDs),
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("provider %s (%s): %w: %w", providerKey, providerType, errs.ErrProvider, err)
 	}
+	m.GetConfig().MaxTokens = maxOutput
 	var modelClient agentcore.ChatModel = m
-	if providerType == "openai" {
+	switch {
+	case providerType == "openai":
 		modelClient = &openAICacheModel{LiteLLMAdapter: m}
+	case IsLocalProvider(providerKey, pc):
+		modelClient = &localModel{LiteLLMAdapter: m}
 	}
 	cache[cacheKey] = modelClient
 	return modelClient, nil
