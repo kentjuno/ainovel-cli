@@ -54,6 +54,67 @@ func TestRenderErrorEventKeepsOneLineSummary(t *testing.T) {
 	}
 }
 
+func TestRenderAnswerKeepsFullTextAndAlignsContinuation(t *testing.T) {
+	answer := strings.Repeat("正文分析需要完整展示。", 20) + "\r\n\r\n请使用 /reopen 以八十年大限开新卷。"
+	for _, width := range []int{50, 61, 81, 100} {
+		ev := host.Event{Time: time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC), Category: "ANSWER", Summary: answer}
+		out := ansi.Strip(renderEventLine(ev, width, 0))
+		lines := strings.Split(out, "\n")
+		if len(lines) < 3 {
+			t.Fatalf("回答必须按宽度换行: %s", out)
+		}
+		var recovered strings.Builder
+		for i, line := range lines {
+			if lipgloss.Width(line) > width {
+				t.Fatalf("回答不能超宽: width=%d line=%q", width, line)
+			}
+			prefix := strings.Repeat(" ", 11)
+			if i == 0 {
+				prefix = "12:00:00 ✦ "
+			}
+			if !strings.HasPrefix(line, prefix) {
+				t.Fatalf("回答续行必须对齐正文: %q", line)
+			}
+			recovered.WriteString(strings.TrimPrefix(line, prefix))
+		}
+		if strings.Join(strings.Fields(recovered.String()), "") != strings.Join(strings.Fields(answer), "") {
+			t.Fatalf("回答正文或操作指引丢失: %s", out)
+		}
+		following := host.Event{Time: ev.Time.Add(time.Second), Category: "SYSTEM", Summary: "后续状态"}
+		if flow := ansi.Strip(renderEventContent([]host.Event{ev, following}, width, 0)); !strings.HasSuffix(flow, "\n12:00:01 ⚙ 后续状态") {
+			t.Fatalf("后续事件必须另起一行: %s", flow)
+		}
+	}
+}
+
+func TestRenderRunningModelShowsStateAndElapsed(t *testing.T) {
+	out := ansi.Strip(renderEventLine(host.Event{
+		ID:       "model-1",
+		Time:     time.Now().Add(-65 * time.Second),
+		Category: "MODEL",
+		Summary:  "思考中",
+		Depth:    1,
+	}, 60, 0))
+	if !strings.Contains(out, "思考中") || !strings.Contains(out, "(1m5s)") {
+		t.Fatalf("进行中的模型响应应显示状态与实时耗时，got %q", out)
+	}
+}
+
+// 模型响应只在等待时占一行：成功返回即移出事件流，随后的同 ID 更新落到正确的行；失败保留。
+func TestFinishedModelResponseLeavesTheEventStream(t *testing.T) {
+	m := Model{eventIndex: map[string]int{}}
+	start := time.Now()
+	m.applyEventProjection(host.Event{ID: "model-1", Time: start, Category: "MODEL", Summary: "等待模型", Depth: 1})
+	m.applyEventProjection(host.Event{ID: "model-1", Time: start, FinishedAt: start.Add(time.Second), Category: "MODEL", Summary: "模型响应", Depth: 1})
+	m.applyEventProjection(host.Event{ID: "tool-1", Time: start, Category: "TOOL", Summary: "draft_chapter", Depth: 1})
+	m.applyEventProjection(host.Event{ID: "model-2", Time: start, Category: "MODEL", Summary: "等待模型", Depth: 1})
+	m.applyEventProjection(host.Event{ID: "model-2", Time: start, FinishedAt: start.Add(time.Second), Failed: true, Category: "MODEL", Summary: "模型响应 错误: 超时", Depth: 1})
+	m.applyEventProjection(host.Event{ID: "tool-1", FinishedAt: start.Add(time.Second), Category: "TOOL"})
+	if len(m.events) != 2 || m.events[0].ID != "tool-1" || m.events[0].Running() || m.events[1].ID != "model-2" || !m.events[1].Failed {
+		t.Fatalf("events = %+v", m.events)
+	}
+}
+
 // TestRenderStatusBar 守护底部状态栏的信息契约：模型身份（窗口+思考）、会话令牌、
 // 花费/预算、书目录都必须在（样式剥离后按纯文本断言）。
 func TestRenderStatusBar(t *testing.T) {

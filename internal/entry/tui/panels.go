@@ -112,13 +112,6 @@ func renderStatePanel(vp viewport.Model, width, height int, focused bool) string
 	return style.Render(vp.View())
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func renderDetailPanel(vp viewport.Model, width, height int, focused bool) string {
 	borderColor := colorDim
 	if focused {
@@ -135,7 +128,7 @@ func renderDetailPanel(vp viewport.Model, width, height int, focused bool) strin
 	return style.Render(vp.View())
 }
 
-func renderWelcome(width, height int, errMsg string, mode startupMode, importHint string) string {
+func renderWelcome(width, height int, errMsg string, mode startupMode, importHint, updateHint string) string {
 	title := lipgloss.NewStyle().
 		Foreground(colorAccent).
 		Bold(true).
@@ -214,6 +207,12 @@ func renderWelcome(width, height int, errMsg string, mode startupMode, importHin
 	} else {
 		b.WriteString(lipgloss.NewStyle().Foreground(colorDim).
 			Render("Đã có thiết lập/đại cương? /start <đường-dẫn> · Đã có bản thảo truyện? /import <đường-dẫn>"))
+	}
+	if updateHint != "" {
+		// 启动版本检查命中新版本：与 importHint 同款强调样式追加一行。
+		b.WriteString("\n")
+		b.WriteString(lipgloss.NewStyle().Foreground(colorAccent2).Bold(true).
+			Render("! " + updateHint))
 	}
 	b.WriteString("\n\n")
 	b.WriteString(lipgloss.NewStyle().Foreground(colorDim).Italic(true).

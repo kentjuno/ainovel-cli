@@ -53,7 +53,7 @@
 - variant 的句式模式章均次数 vs baseline（`patterns[].per_chapter`）
 - 章末短句收尾占比（`ending.short_ratio` 逼近 1 是病）
 - 跨章逐字重复句条数（`repeated_sentences`）
-- 标题格式混用（`title_formats`）
+- 标题格式混用（`title_formats`）：运行时与离线评测都按已完成章节的终稿首个非空行统计，保留 Markdown 与章号；无可用首行时才回落到摘要标题，不使用计划大纲。章号识别兼容系统生成的“第 N 章”及无空格写法。
 - 开篇时间词率（`opening_time_rate`）
 
 这些是零 LLM 成本、确定性、且正打在质量瓶颈上的指标。**LLM Judge 是补充，stylestat delta 是主线。**
@@ -204,7 +204,7 @@ Case 是评测输入的最小单位，也是一组**事实层断言**。用 JSON
 **关键纪律：断言契约，不断言精确工具序列。** 架构押注 LLM 自主决策流程（`architecture.md` §2.1），把工具顺序写死会在评测层重新引入被 §10.13 拒绝的"为 LLM 行为写硬编码"。所以这里只断言**必然事实**：
 
 - Writer：`chapter:N:commit` checkpoint 存在；commit 后子代理本轮结束（无超长尾随正文）；draft checkpoint 先于 commit。**不**断言"必须 novel_context→read_chapter→plan→draft→check→commit 这个精确顺序**。
-- Architect：写作期 outline 只增不全覆（`expand_arc`/`append_volume` 的 checkpoint，没有第二条 `layered_outline` 全量写）；展开后扁平 outline 与 layered 章节数一致。
+- Architect：写作期 outline 只增不全覆（`expand_next_arc`/`append_volume` 的 checkpoint，没有第二条 `layered_outline` 全量写）；展开后扁平 outline 与 layered 章节数一致。
 - Editor：`ReviewEntry.Verdict` 合法（accept/polish/rewrite）；rewrite/polish 必须产出 affected chapters；弧末有 `arc_summary`、卷末有 `volume_summary` checkpoint。
 - Engine 派发：Route 指令与实际运行的 Worker 匹配（从 session trace 读，diag `repeatedErrors` 兜底循环）；语义裁定核对 `meta/decisions.jsonl`。
 

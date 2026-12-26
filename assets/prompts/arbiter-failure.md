@@ -6,7 +6,7 @@ Những gì chuyển đến bạn đều là những sự cố mà mã nguồn x
 
 ## worker_failure (Subagent thực thi thất bại)
 
-Trước tiên đọc văn bản `error`: trong lỗi thường nêu rõ lối thoát đúng (ví dụ: "bắt buộc phải expand_arc hoặc append_volume trước", "chương chưa vào hàng đợi").
+Trước tiên đọc văn bản `error`: trong lỗi thường nêu rõ lối thoát đúng (ví dụ: "bắt buộc phải expand_next_arc hoặc append_volume trước", "chương chưa vào hàng đợi").
 
 - Lỗi chỉ rõ cần một subagent **khác** thực hiện điều gì trước → `reroute` + dispatch (viết lối thoát thành nhiệm vụ rõ ràng)
 - Lỗi có vẻ mang tính tạm thời/môi trường và bản thân nhiệm vụ ban đầu là đúng → `retry`

@@ -27,7 +27,6 @@ type Store struct {
 	Signals        *SignalStore
 	Runtime        *RuntimeStore
 	Characters     *CharacterStore
-	Cast           *CastStore
 	World          *WorldStore
 	Checkpoints    *CheckpointStore
 	Sessions       *SessionStore
@@ -41,9 +40,10 @@ type Store struct {
 }
 
 const (
-	LegacyProjectFormatVersion  = 1
-	CurrentProjectFormatVersion = 2
-	projectFormatPath           = "meta/format.json"
+	LegacyProjectFormatVersion        = 1
+	ChapterRecordProjectFormatVersion = 2
+	CurrentProjectFormatVersion       = 3
+	projectFormatPath                 = "meta/format.json"
 )
 
 type projectFormat struct {
@@ -70,7 +70,6 @@ func NewStore(dir string) *Store {
 		Signals:        NewSignalStore(mk()),
 		Runtime:        NewRuntimeStore(mk()),
 		Characters:     NewCharacterStore(mk(), outline),
-		Cast:           NewCastStore(mk()),
 		World:          NewWorldStore(mk()),
 		Checkpoints:    NewCheckpointStore(io),
 		Sessions:       NewSessionStore(mk()),
@@ -90,6 +89,15 @@ func (s *Store) SetLanguage(lang string) {
 	for _, x := range s.ios {
 		x.SetLanguage(lang)
 	}
+}
+
+// ChapterText 按作品语种渲染终稿标题行。中文沿用「# 第 N 章 标题」；越南语标题
+// 本身已带「Chương N」，只规整格式与章号，避免正文里混入中文标签。
+func (s *Store) ChapterText(chapter int, title, content string) string {
+	if s.Drafts.io.lang == "vi" {
+		return domain.ApplyChapterHeading(content, title, chapter)
+	}
+	return domain.ChapterText(chapter, title, content)
 }
 
 // Dir 返回输出根目录。
@@ -274,44 +282,64 @@ func (s *Store) Init() error {
 
 // ── 跨域协调方法 ──
 
-// ExpandArc 将骨架弧校准并展开为详细章节（Outline + Progress 联动）。
-func (s *Store) ExpandArc(volumeIdx, arcIdx int, expansion domain.ArcExpansion) error {
+// ArcPosition 是由分层大纲故事顺序确定的卷弧位置。
+type ArcPosition struct {
+	Volume int
+	Arc    int
+}
+
+// ExpandNextArc 展开当前已完成弧之后的下一弧（Outline + Progress 联动）。
+// 目标由已落盘进度和大纲共同确定，模型只负责创作内容。
+func (s *Store) ExpandNextArc(expansion domain.ArcExpansion) (ArcPosition, error) {
 	s.crossMu.Lock()
 	defer s.crossMu.Unlock()
 
 	s.Outline.io.mu.Lock()
 	defer s.Outline.io.mu.Unlock()
 
-	volumes, err := s.Outline.expandArcUnlocked(volumeIdx, arcIdx, expansion)
-	if err != nil {
-		return err
+	var volumes []domain.VolumeOutline
+	if err := s.Outline.io.ReadJSONUnlocked("layered_outline.json", &volumes); err != nil {
+		return ArcPosition{}, fmt.Errorf("load layered_outline: %w", err)
 	}
+	repairMissingLayeredIndexes(volumes)
 
 	s.Progress.io.mu.Lock()
 	defer s.Progress.io.mu.Unlock()
 
 	p, err := s.Progress.loadUnlocked()
 	if err != nil {
-		return err
+		return ArcPosition{}, err
 	}
 	if p == nil {
-		p = &domain.Progress{}
+		return ArcPosition{}, fmt.Errorf("progress 未初始化: %w", errs.ErrToolPrecondition)
+	}
+	boundary := checkArcBoundary(volumes, p.LatestCompleted())
+	if boundary == nil || !boundary.IsArcEnd || boundary.nextVolumePos < 0 {
+		return ArcPosition{}, fmt.Errorf("当前进度不在弧末，无下一弧可展开: %w", errs.ErrToolPrecondition)
+	}
+	position := ArcPosition{Volume: boundary.NextVolume, Arc: boundary.NextArc}
+	volumes, err = s.Outline.expandArcAtUnlocked(volumes, boundary.nextVolumePos, boundary.nextArcPos, expansion)
+	if err != nil {
+		return ArcPosition{}, err
 	}
 	p.TotalChapters = domain.EstimatedChapterCapacity(volumes)
-	return s.Progress.saveUnlocked(p)
+	if err := s.Progress.saveUnlocked(p); err != nil {
+		return ArcPosition{}, err
+	}
+	return position, nil
 }
 
 // AppendVolume 追加新卷到分层大纲末尾（Outline + Progress 联动）。
-func (s *Store) AppendVolume(vol domain.VolumeOutline) error {
+func (s *Store) AppendVolume(vol domain.VolumeOutline) (domain.VolumeOutline, error) {
 	s.crossMu.Lock()
 	defer s.crossMu.Unlock()
 
 	s.Outline.io.mu.Lock()
 	defer s.Outline.io.mu.Unlock()
 
-	volumes, err := s.Outline.appendVolumeUnlocked(vol)
+	volumes, saved, err := s.Outline.appendVolumeUnlocked(vol)
 	if err != nil {
-		return err
+		return domain.VolumeOutline{}, err
 	}
 
 	s.Progress.io.mu.Lock()
@@ -319,13 +347,16 @@ func (s *Store) AppendVolume(vol domain.VolumeOutline) error {
 
 	p, err := s.Progress.loadUnlocked()
 	if err != nil {
-		return err
+		return domain.VolumeOutline{}, err
 	}
 	if p == nil {
 		p = &domain.Progress{}
 	}
 	p.TotalChapters = domain.EstimatedChapterCapacity(volumes)
-	return s.Progress.saveUnlocked(p)
+	if err := s.Progress.saveUnlocked(p); err != nil {
+		return domain.VolumeOutline{}, err
+	}
+	return saved, nil
 }
 
 // ReviseOutline 从 fromChapter 起替换尚未发生的计划尾段。

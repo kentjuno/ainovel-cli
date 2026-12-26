@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -309,73 +310,6 @@ func TestCommitChapterRewriteKeepsOwnForeshadowPlant(t *testing.T) {
 	}
 	if len(progress.PendingRewrites) != 0 {
 		t.Fatalf("返工队列应已排空，实际 %v", progress.PendingRewrites)
-	}
-}
-
-func TestCommitChapterRewriteRepairsPlantLostByPreviousFailure(t *testing.T) {
-	const foreshadowID = "F24_LICENSE_SUSPENSION"
-	s := store.NewStore(t.TempDir())
-	if err := s.Init(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Progress.Init(10); err != nil {
-		t.Fatal(err)
-	}
-	// 模拟旧版本第一次返工失败后的状态：派生账本仍保留正确的种植事实，
-	// 但章节记录已被 advance 覆盖，缺少同章 plant。
-	oldContent := "旧版本失败后留下的终稿。"
-	if _, err := s.ChapterRecords.Accept(2, domain.ChapterOriginGenerated, oldContent, domain.ChapterFacts{
-		Title: "第二章", Summary: "损坏记录", KeyEvents: []string{"推进线索"},
-		ForeshadowUpdates: []domain.ForeshadowUpdate{{ID: foreshadowID, Action: "advance"}},
-	}, domain.StyleDelta{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Drafts.SaveFinalChapter(2, oldContent); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.World.SaveForeshadowLedger([]domain.ForeshadowEntry{{
-		ID: foreshadowID, Description: "执照暂停线索", PlantedAt: 2, Status: "planted",
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Progress.MarkChapterComplete(2, 3000, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Progress.SetPendingRewrites([]int{2}, "恢复旧版本损坏记录"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Progress.SetFlow(domain.FlowPolishing); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Drafts.SaveDraft(2, "修复后的第二章正文。"); err != nil {
-		t.Fatal(err)
-	}
-
-	args, err := json.Marshal(map[string]any{
-		"chapter": 2, "title": "第二章", "summary": "恢复伏笔链",
-		"characters": []string{"主角"}, "key_events": []string{"推进线索"},
-		"foreshadow_updates": []map[string]any{{"id": foreshadowID, "action": "advance"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newTestCommitChapterTool(s).Execute(context.Background(), args); err != nil {
-		t.Fatalf("旧版本丢失的同章 plant 应可确定性恢复: %v", err)
-	}
-
-	record, err := s.ChapterRecords.Load(2)
-	if err != nil || record == nil {
-		t.Fatalf("Load record: %+v err=%v", record, err)
-	}
-	if got := record.Facts.ForeshadowUpdates; len(got) != 2 || got[0].Action != "plant" || got[0].ID != foreshadowID || got[1].Action != "advance" {
-		t.Fatalf("repaired foreshadow chain = %+v", got)
-	}
-	ledger, err := s.World.LoadForeshadowLedger()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ledger) != 1 || ledger[0].Status != "advanced" || ledger[0].PlantedAt != 2 {
-		t.Fatalf("reprojected ledger = %+v", ledger)
 	}
 }
 
@@ -691,7 +625,7 @@ func TestCommitChapterRewriteRecoveryUsesFrozenDraft(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadChapterText: %v", err)
 	}
-	if final != "# 冻结标题\n\n第二章已经完成的重写正文" {
+	if final != domain.ChapterText(2, "冻结标题", "第二章已经完成的重写正文") {
 		t.Fatalf("rewrite recovery used overwritten draft: %q", final)
 	}
 	summary, err := s.Summaries.LoadSummary(2)
@@ -703,9 +637,7 @@ func TestCommitChapterRewriteRecoveryUsesFrozenDraft(t *testing.T) {
 	}
 }
 
-// TestCommitChapterUpdatesCastLedger 验证：commit_chapter 把本章 characters 累加进 cast_ledger，
-// cast_intros 提供的 brief_role 被采用，且 characters.json 中的核心角色不进入 ledger。
-func TestCommitChapterUpdatesCastLedger(t *testing.T) {
+func TestCommitChapterProjectsCastFromRecords(t *testing.T) {
 	dir := t.TempDir()
 	s := store.NewStore(dir)
 	if err := s.Init(); err != nil {
@@ -717,7 +649,7 @@ func TestCommitChapterUpdatesCastLedger(t *testing.T) {
 	if err := s.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
 		t.Fatalf("UpdatePhase: %v", err)
 	}
-	// 设定核心角色档案（这些不应进 cast_ledger）
+	// 设定核心角色档案（这些不应进入配角视图）。
 	if err := s.Characters.Save([]domain.Character{
 		{Name: "林墨", Role: "主角", Tier: "core"},
 		{Name: "李清砚", Role: "导师", Tier: "important"},
@@ -726,6 +658,10 @@ func TestCommitChapterUpdatesCastLedger(t *testing.T) {
 	}
 	if err := s.Drafts.SaveDraft(1, "第一章正文，林墨遇到客栈老板老周与小厮阿云。"); err != nil {
 		t.Fatalf("SaveDraft: %v", err)
+	}
+	// 旧版派生文件即使损坏，也不应参与当前提交或配角视图。
+	if err := os.WriteFile(filepath.Join(dir, "meta", "cast_ledger.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	tool := newTestCommitChapterTool(s)
@@ -743,6 +679,12 @@ func TestCommitChapterUpdatesCastLedger(t *testing.T) {
 	if _, err := tool.Execute(context.Background(), args); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
+	if legacy, err := os.ReadFile(filepath.Join(dir, "meta", "cast_ledger.json")); err != nil || string(legacy) != "{" {
+		t.Fatalf("commit 不应读写旧版配角名册: content=%q err=%v", legacy, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "meta", "rule_violations.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("commit 不应创建机械违规派生文件: %v", err)
+	}
 	summary, err := s.Summaries.LoadSummary(1)
 	if err != nil {
 		t.Fatal(err)
@@ -751,12 +693,12 @@ func TestCommitChapterUpdatesCastLedger(t *testing.T) {
 		t.Fatalf("committed title = %+v", summary)
 	}
 
-	entries, err := s.Cast.Load()
+	entries, err := s.BuildCast([]int{1})
 	if err != nil {
-		t.Fatalf("Cast.Load: %v", err)
+		t.Fatalf("BuildCast: %v", err)
 	}
 	if len(entries) != 2 {
-		t.Fatalf("expected 2 ledger entries (老周/阿云), got %d: %+v", len(entries), entries)
+		t.Fatalf("expected 2 cast entries (老周/阿云), got %d: %+v", len(entries), entries)
 	}
 	byName := map[string]domain.CastEntry{}
 	for _, e := range entries {
@@ -769,10 +711,10 @@ func TestCommitChapterUpdatesCastLedger(t *testing.T) {
 		t.Errorf("阿云 entry wrong: %+v", e)
 	}
 	if _, ok := byName["林墨"]; ok {
-		t.Errorf("核心角色 林墨 不应进 ledger")
+		t.Errorf("核心角色 林墨 不应进入配角视图")
 	}
 	if _, ok := byName["李清砚"]; ok {
-		t.Errorf("核心角色 李清砚 不应进 ledger")
+		t.Errorf("核心角色 李清砚 不应进入配角视图")
 	}
 }
 
@@ -878,7 +820,7 @@ func TestCommitChapterReplayAfterPartialCommitDoesNotDuplicateWorldState(t *test
 	if err != nil {
 		t.Fatalf("LoadChapterText: %v", err)
 	}
-	if final != "# 第一章\n\n第一章正文，林墨遇到黑影并突破。" {
+	if final != domain.ChapterText(1, "第一章", "第一章正文，林墨遇到黑影并突破。") {
 		t.Fatalf("recovery used overwritten draft: %q", final)
 	}
 }
@@ -1025,7 +967,7 @@ func TestCommitChapterNonLayeredRecompletesAfterRework(t *testing.T) {
 }
 
 // TestCommitChapterLayeredReopenRecompletesDespiteOpenThread 验证收口：分层书经 reopen
-// 返工后，即便 compass 仍有未收束长线（返工可能扰动），排空后也按"结构完整"重新完结——
+// 返工后，即便 compass 仍有未收束长线（返工可能扰动），聚合重建后也按"结构完整"重新完结——
 // 不卡在 writing，杜绝终卷末越界续写死循环（§6.5 / known_outline_exhaustion 家族）。
 // 反证：若 reopen 路径仍用质量级 layeredBookComplete，本例 open thread 会让其返 false、
 // book_complete 为假，测试即失败。
@@ -1073,6 +1015,15 @@ func TestCommitChapterLayeredReopenRecompletesDespiteOpenThread(t *testing.T) {
 			t.Fatalf("MarkChapterComplete %d: %v", ch, err)
 		}
 	}
+	if err := s.World.SaveReview(domain.ReviewEntry{Chapter: 2, Scope: "arc", Verdict: "accept", Summary: "原评审"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Summaries.SaveArcSummary(domain.ArcSummary{Volume: 1, Arc: 1, Summary: "旧弧摘要"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Summaries.SaveVolumeSummary(domain.VolumeSummary{Volume: 1, Summary: "旧卷摘要"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Progress.MarkComplete(); err != nil {
 		t.Fatalf("MarkComplete: %v", err)
 	}
@@ -1101,8 +1052,12 @@ func TestCommitChapterLayeredReopenRecompletesDespiteOpenThread(t *testing.T) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if bc, _ := out["book_complete"].(bool); !bc {
-		t.Error("reopen 返工排空后应按结构完整重新完结（即便长线未收束）")
+	if bc, _ := out["book_complete"].(bool); bc {
+		t.Error("reopen 返工排空后仍须等待聚合工件重建")
+	}
+	saveRebuiltArc(t, s, 1, 1)
+	if !saveRebuiltVolume(t, s, 1) {
+		t.Fatal("重建后应按结构完整重新完结（即便长线未收束）")
 	}
 	p, _ := s.Progress.Load()
 	if p.Phase != domain.PhaseComplete {
@@ -1225,9 +1180,9 @@ func TestCommitChapterAllowsTitleOnlyRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 标题由引擎渲染进正文首行，因此只改标题也会改变文件——变的必须只有标题行。
-	if final != "# 更准确的新标题\n\n"+body {
-		t.Fatalf("title-only rewrite changed body: %q", final)
+	// 终稿由系统写成「# 第 N 章 标题」加正文：标题换了，正文不变。
+	if want := domain.ChapterText(2, "更准确的新标题", body); final != want {
+		t.Fatalf("title-only rewrite final = %q, want %q", final, want)
 	}
 }
 
@@ -1293,7 +1248,7 @@ func TestCommitChapterLayeredRejectsOutOfRangeChapter(t *testing.T) {
 
 // TestCommitChapterLayeredAutoCompletesWhenDone 验证分层模式确定性完结兜底：
 // 大纲全部展开并写完 + 无骨架弧 + 无返工 + 活跃伏笔为零 + 指南针长线收束时，
-// 最后一章 commit 自动推 Phase=Complete，不依赖架构师主动调 complete_book。
+// 末弧评审与摘要收尾后自动推 Phase=Complete，不依赖架构师主动调 complete_book。
 // 这是 9bf26a5 删掉分层自动完结后引入的 livelock 的修复（终卷末尾模型既不 append
 // 也不 complete → 写手裸跑越界死循环）。
 func TestCommitChapterLayeredAutoCompletesWhenDone(t *testing.T) {
@@ -1358,9 +1313,16 @@ func TestCommitChapterLayeredAutoCompletesWhenDone(t *testing.T) {
 		t.Fatal("写完第 1 章 phase 不应为 complete")
 	}
 
-	// 第 2 章（最后一章）：应自动完结
-	if bc, _ := commit(2)["book_complete"].(bool); !bc {
-		t.Fatal("写完最后一章应自动完结")
+	// 第 2 章（最后一章）：仍须等待评审与摘要，而不是越过质量收尾。
+	if bc, _ := commit(2)["book_complete"].(bool); bc {
+		t.Fatal("写完最后一章不应跳过聚合工件")
+	}
+	if _, err := NewSaveReviewTool(s).Execute(t.Context(), basisReviewArgs(t, "arc", 2)); err != nil {
+		t.Fatal(err)
+	}
+	saveRebuiltArc(t, s, 1, 1)
+	if !saveRebuiltVolume(t, s, 1) {
+		t.Fatal("评审与摘要全部收尾后应自动完结")
 	}
 	if p, _ := s.Progress.Load(); p.Phase != domain.PhaseComplete {
 		t.Fatalf("expected phase=complete, got %s", p.Phase)
@@ -1611,5 +1573,35 @@ func TestCommitChapterLayeredNoAutoCompleteWithOpenThreads(t *testing.T) {
 	}
 	if p, _ := s.Progress.Load(); p.Phase == domain.PhaseComplete {
 		t.Fatal("活跃长线未收束时不应自动完结")
+	}
+}
+
+// 终稿的章号与标题由系统按提交的 title 统一写成「# 第 N 章 标题」，草稿里自带的标题行剥掉。
+func TestCommitChapterWritesCanonicalHeading(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.Init(10); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Drafts.SaveDraft(1, "第 1 章《雨夜》\n\n他望着窗外。"); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]any{
+		"chapter": 1, "title": "雨夜归人", "summary": "推进", "characters": []string{"主角"}, "key_events": []string{"归来"},
+	})
+	if _, err := newTestCommitChapterTool(s).Execute(context.Background(), args); err != nil {
+		t.Fatal(err)
+	}
+	final, err := s.Drafts.LoadChapterText(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "# 第 1 章 雨夜归人\n\n他望着窗外。"; final != want {
+		t.Fatalf("final = %q, want %q", final, want)
 	}
 }

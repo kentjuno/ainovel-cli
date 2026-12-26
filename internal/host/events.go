@@ -6,18 +6,19 @@ import (
 
 // Event 是 TUI 消费的结构化事件。
 //
-// 对于 TOOL / DISPATCH / DECISION 三类调用事件，同一次调用的开始与结束共用一个 ID：
+// 对于 MODEL / TOOL / DISPATCH / DECISION 调用事件，同一次调用的开始与结束共用一个 ID：
 // 开始时先发 FinishedAt 为零值的事件（TUI 渲染为"进行中"样式）；
 // 结束时再发一条同 ID 的事件，填入 FinishedAt + Duration（+ Failed），
 // TUI 按 ID 定位原行原地更新，避免"开始一行、完成又一行"的冗余。
 //
 // SYSTEM / ERROR / CONTEXT 等非调用类事件 ID 为空，每条独立追加。
+// ANSWER 保存面向用户的完整回答，由 TUI 折行展示，不按状态事件截断。
 type Event struct {
 	ID         string    // 同一次调用的开始/结束共用；非调用事件为空
 	Time       time.Time // 首次发出时间（开始时刻）
 	FinishedAt time.Time // 零值 = 进行中；非零 = 已完成
 	Failed     bool      // 已完成但失败（仅完成态有意义）
-	Category   string    // DISPATCH / TOOL / DECISION / SYSTEM / REVIEW / CHECK / ERROR / CONTEXT
+	Category   string    // DISPATCH / MODEL / TOOL / DECISION / ANSWER / SYSTEM / REVIEW / CHECK / ERROR / CONTEXT
 	Agent      string    // 产生事件的 agent
 	Summary    string
 	Detail     string        // 完整文案，写入日志不截断供排查；为空回退 Summary。UI 只读 Summary
@@ -29,7 +30,7 @@ type Event struct {
 }
 
 // Running 返回事件是否处于进行中。
-// 仅调用类事件（有 ID 的 TOOL / DISPATCH / DECISION）可能进行中；其它类型总是返回 false。
+// 仅调用类事件（有 ID 的 MODEL / TOOL / DISPATCH / DECISION）可能进行中；其它类型总是返回 false。
 func (e Event) Running() bool {
 	return e.hasLifecycle() && e.FinishedAt.IsZero()
 }
@@ -39,7 +40,7 @@ func (e Event) hasLifecycle() bool {
 		return false
 	}
 	switch e.Category {
-	case "TOOL", "DISPATCH", "DECISION":
+	case "MODEL", "TOOL", "DISPATCH", "DECISION":
 		return true
 	default:
 		return false
@@ -105,7 +106,7 @@ type UISnapshot struct {
 	Premise          string
 	Outline          []OutlineSnapshot
 	Characters       []string
-	SupportingCount  int      // 配角名册中的次要角色总数
+	SupportingCount  int      // 章节记录中的次要角色总数
 	RecentSupporting []string // 最近活跃的次要角色（最多 5 个，按 LastSeenChapter 倒序）
 	Layered          bool
 	CurrentVolumeArc string
