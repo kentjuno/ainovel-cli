@@ -15,7 +15,8 @@
 
   // Danh mục cấu hình nhà cung cấp AI (Provider).
   // Các provider được hỗ trợ sẵn: openai, anthropic, gemini, openrouter, deepseek, qwen, glm, grok, mimo, ollama, bedrock.
-  // Đối với proxy tùy chỉnh, bạn cần chỉ định thêm trường "type" (openai/anthropic/gemini).
+  // Đối với proxy tùy chỉnh, bạn cần chỉ định thêm trường "type" (openai/anthropic/gemini),
+  // hoặc "type": "local" cho LM Studio, llama.cpp, vLLM.
   "providers": {
     // 1. Ollama Cục bộ (Chạy offline trên máy tính, hoàn toàn miễn phí)
     "ollama": {
@@ -24,14 +25,25 @@
       // Lưu ý: Endpoint OpenAI-compatible của Ollama bắt buộc phải có đuôi /v1
       "base_url": "http://localhost:11434/v1",
       // Không bắt buộc phải có api_key đối với Ollama
+      // context_window phải khớp với context mà Ollama thực sự cấp (xem cột CONTEXT của "ollama ps").
+      // max_output_tokens (tùy chọn): token tối đa mỗi lần trả lời; bỏ trống = 1/4 context_window với model local.
       "models": [
-        { "name": "qwen2.5:14b", "context_window": 65536 },
-        { "name": "ainovel-qwen", "context_window": 65536 }
+        { "name": "qwen3.8:27b", "context_window": 65536 },
+        { "name": "ainovel-qwen", "context_window": 65536, "max_output_tokens": 16384 }
       ],
-      // Thời gian chờ stream rảnh rỗi (Go duration, mặc định "5m"):
-      // Với mô hình local chạy trên máy cấu hình vừa phải, có thể đặt "15m" để không bị timeout khi suy luận dài.
+      // Thời gian chờ stream rảnh rỗi (Go duration, mặc định "15m" với server local, "5m" với cloud):
+      // Tăng lên nếu máy chậm và hay bị ngắt khi suy luận dài.
       "stream_idle_timeout": "15m"
     },
+
+    // 1b. LM Studio / llama.cpp / vLLM: dùng "type": "local".
+    // Cổng mặc định: LM Studio 1234, llama.cpp 8080, vLLM 8000.
+    // "lmstudio": {
+    //   "type": "local",
+    //   "base_url": "http://localhost:1234/v1",
+    //   "models": [{ "name": "ten-model-tren-server", "context_window": 65536 }],
+    //   "extra_body": { "min_p": 0.05 }
+    // },
 
     // 2. OpenRouter (Truy cập hầu hết các mô hình Claude, Gemini, DeepSeek, Qwen qua 1 API key)
     "openrouter": {
@@ -40,7 +52,7 @@
       "models": [
         { "name": "google/gemini-2.5-flash", "context_window": 200000 },
         { "name": "google/gemini-2.5-pro", "context_window": 1000000 },
-        { "name": "anthropic/claude-3.5-sonnet", "context_window": 200000 },
+        { "name": "anthropic/claude-sonnet-5.6", "context_window": 200000 },
         { "name": "deepseek/deepseek-chat", "context_window": 64000 }
       ],
       // (Tùy chọn) Tham số bổ sung gửi kèm theo mỗi request (temperature, top_p, min_p...)
@@ -51,7 +63,7 @@
     "anthropic": {
       "api_key": "sk-ant-YOUR_ANTHROPIC_KEY",
       "models": [
-        { "name": "claude-3-5-sonnet-20241022", "context_window": 200000, "json_schema": true }
+        { "name": "claude-sonnet-5-6", "context_window": 200000, "json_schema": true }
       ]
     },
 

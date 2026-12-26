@@ -39,7 +39,7 @@ func TestCreateModelPromptCacheCompatibility(t *testing.T) {
 					model, err := createModelFromConfig("alias", "gpt-5.4", ProviderConfig{
 						Type: tc.provider, API: tc.api, APIKey: "test-key", BaseURL: srv.URL,
 						Extra: map[string]any{"prompt_cache_params": true},
-					}, map[string]agentcore.ChatModel{})
+					}, defaultMaxOutputTokens, map[string]agentcore.ChatModel{})
 					if err != nil {
 						t.Fatal(err)
 					}

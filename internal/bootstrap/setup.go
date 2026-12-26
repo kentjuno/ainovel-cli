@@ -1,10 +1,12 @@
 package bootstrap
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -35,6 +37,7 @@ type setupProvider struct {
 	name           string
 	label          string
 	baseURL        string // base_url điền sẵn
+	apiType        string // giao thức cố định của preset (rỗng = theo tên Provider)
 	needType       bool   // Proxy tùy chỉnh cần hỏi thêm type và base_url
 	apiKeyOptional bool   // true nếu cho phép để trống API Key
 }
@@ -44,12 +47,16 @@ type ProviderPreset struct {
 	Name           string
 	Label          string
 	BaseURL        string
+	Type           string
 	NeedType       bool
 	APIKeyOptional bool
 }
 
 var setupProviders = []setupProvider{
 	{name: "ollama", label: "Ollama (Cục bộ / Offline - Miễn phí)", baseURL: "http://localhost:11434/v1", apiKeyOptional: true},
+	{name: "lmstudio", label: "LM Studio (Cục bộ)", baseURL: "http://localhost:1234/v1", apiType: ProviderTypeLocal, apiKeyOptional: true},
+	{name: "llamacpp", label: "llama.cpp / llama-server (Cục bộ)", baseURL: "http://localhost:8080/v1", apiType: ProviderTypeLocal, apiKeyOptional: true},
+	{name: "vllm", label: "vLLM (Tự chạy)", baseURL: "http://localhost:8000/v1", apiType: ProviderTypeLocal, apiKeyOptional: true},
 	{name: "openrouter", label: "OpenRouter (Claude, Gemini, DeepSeek, Qwen...)", baseURL: "https://openrouter.ai/api/v1"},
 	{name: "gemini", label: "Google Gemini", baseURL: ""},
 	{name: "anthropic", label: "Anthropic Claude", baseURL: ""},
@@ -68,7 +75,7 @@ func ProviderPresets() []ProviderPreset {
 	out := make([]ProviderPreset, 0, len(setupProviders))
 	for _, preset := range setupProviders {
 		out = append(out, ProviderPreset{
-			Name: preset.name, Label: preset.label, BaseURL: preset.baseURL,
+			Name: preset.name, Label: preset.label, BaseURL: preset.baseURL, Type: preset.apiType,
 			NeedType: preset.needType, APIKeyOptional: preset.apiKeyOptional,
 		})
 	}
@@ -108,7 +115,7 @@ func RunSetup() (Config, error) {
 	}
 
 	providerName := sp.name
-	var pc ProviderConfig
+	pc := ProviderConfig{Type: sp.apiType}
 	printStepDone("Nhà cung cấp AI", sp.label)
 
 	// Tùy biến proxy: hỏi thêm tên và giao thức API
@@ -159,16 +166,22 @@ func RunSetup() (Config, error) {
 	}
 
 	// Step 5: Tên Model (bắt buộc)
-	modelPlaceholder := "Ví dụ: qwen2.5:14b / ainovel-qwen / google/gemini-2.5-flash / claude-3-5-sonnet"
-	if providerName == "ollama" {
-		modelPlaceholder = "Ví dụ: qwen2.5:14b / ainovel-qwen / qwen3:14b"
+	modelPlaceholder := "Ví dụ: google/gemini-3.5-flash / anthropic/claude-sonnet-5.6"
+	if IsLocalProvider(providerName, pc) {
+		modelPlaceholder = "Tên đúng như server đang dùng, ví dụ: qwen3.8:27b / gemma4:12b"
 	}
 	modelName, err := runTextInput("[5/5] Tên Model chính", modelPlaceholder)
 	if err != nil {
 		return Config{}, err
 	}
 	printStepDone("Model", modelName)
-	pc.Models = []ModelConfig{{Name: modelName}}
+	model := ModelConfig{Name: modelName}
+	if IsLocalProvider(providerName, pc) {
+		if model.ContextWindow, err = askLocalContextWindow(pc, modelName); err != nil {
+			return Config{}, err
+		}
+	}
+	pc.Models = []ModelConfig{model}
 
 	cfg := Config{
 		Provider:  providerName,
@@ -203,6 +216,42 @@ func RunSetup() (Config, error) {
 	fmt.Fprintln(os.Stderr)
 
 	return cfg, nil
+}
+
+// askLocalContextWindow hỏi context thật của model local. Tự dò từ server nếu
+// được để người dùng chỉ cần nhấn Enter.
+func askLocalContextWindow(pc ProviderConfig, model string) (int, error) {
+	defaultWindow := DefaultLocalContextWindow
+	label := "Cửa sổ ngữ cảnh (context) mà server đang cấp cho model, tính bằng token"
+	if detected := DetectLocalContextWindow(context.Background(), pc, model); detected > 0 {
+		defaultWindow = detected
+		label += fmt.Sprintf("\n  Server báo đang cấp %d token, nhấn Enter để dùng số này", detected)
+	} else {
+		label += fmt.Sprintf("\n  Chưa đọc được từ server, nhấn Enter để dùng %d", defaultWindow)
+	}
+	for {
+		raw, err := runTextInputWithDefault(label, strconv.Itoa(defaultWindow), strconv.Itoa(defaultWindow))
+		if err != nil {
+			return 0, err
+		}
+		window, err := ParseTokenCount(raw)
+		if err != nil {
+			printStepWarning(err.Error())
+			continue
+		}
+		if window == 0 {
+			window = defaultWindow
+		}
+		printStepDone("Cửa sổ ngữ cảnh", fmt.Sprintf("%d token", window))
+		if warning := ContextWindowWarning(window); warning != "" {
+			printStepWarning(warning)
+		}
+		return window, nil
+	}
+}
+
+func printStepWarning(text string) {
+	fmt.Fprintf(os.Stderr, "  %s %s\n", lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("!"), text)
 }
 
 func saveExampleConfig() {
@@ -270,6 +319,7 @@ func runProviderSelect() (setupProvider, error) {
 
 var apiTypeOptions = []setupProvider{
 	{name: "openai", label: "Chuẩn OpenAI (Tương thích phần lớn các bên)"},
+	{name: ProviderTypeLocal, label: "Server tự chạy (LM Studio, llama.cpp, vLLM...)"},
 	{name: "anthropic", label: "Chuẩn Anthropic"},
 	{name: "gemini", label: "Chuẩn Google Gemini"},
 }

@@ -5,7 +5,6 @@ import (
 
 	"github.com/voocel/agentcore"
 	corecontext "github.com/voocel/agentcore/context"
-	"github.com/voocel/ainovel-cli/internal/bootstrap"
 )
 
 // contextManagerConfig 聚合 ContextManager 的全部配置参数。
@@ -69,12 +68,12 @@ type roleContextProfile struct {
 }
 
 // newRoleContextManager 按当前模型窗口构建该档案的 ContextManager。
-func newRoleContextManager(p roleContextProfile, model agentcore.ChatModel, window int, contextToolName string) *corecontext.ContextEngine {
+func newRoleContextManager(p roleContextProfile, model agentcore.ChatModel, window, reserve int, contextToolName string) *corecontext.ContextEngine {
 	summary := p.Summary
 	return newContextManager(contextManagerConfig{
 		Model:           model,
 		ContextWindow:   window,
-		ReserveTokens:   bootstrap.CompactReserveTokens(window),
+		ReserveTokens:   reserve,
 		Agent:           p.Agent,
 		CommitProjected: true,
 		ToolMicrocompact: &corecontext.ToolResultMicrocompactConfig{

@@ -184,6 +184,9 @@ func (h *Host) prepareProviderDraftLocked(draft ModelConfigurationDraft) (prepar
 		if model.ContextWindow < 0 {
 			return preparedProviderDraft{}, fmt.Errorf("模型 %q 的上下文窗口不能为负数", model.Name)
 		}
+		if model.MaxOutputTokens < 0 {
+			return preparedProviderDraft{}, fmt.Errorf("giới hạn đầu ra của model %q không được âm", model.Name)
+		}
 		if seen[model.Name] {
 			return preparedProviderDraft{}, fmt.Errorf("模型 %q 重复", model.Name)
 		}
